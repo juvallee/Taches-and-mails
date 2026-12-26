@@ -95,3 +95,7 @@
 #tm-panel .tm-event-icon { font-size:1.15em; flex:none; }
 #tm-panel .tm-event-main { display:flex; flex-direction:column; flex:1; min-width:0; }
 #tm-panel .tm-event-main .tm-btn { text-align:start; }
+
+#tm-panel .tm-wrap { flex-wrap:wrap; }
+#tm-panel .tm-calendar-missing { color:inherit; border-inline-start:3px solid #d97706; padding:4px 6px; background:var(--tm-soft); font-size:.9em; }
+#tm-panel .tm-work-card .tm-delete { color: #d54848; }

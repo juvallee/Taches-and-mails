@@ -176,7 +176,9 @@ async function handle(action) {
   } else {
     const { tasks, settings, workspace } = await load();
     const item = workspace.find(t => t.id === action.id);
-    if (action.type === "workspaceAdd" || item) {
+    if (action.type === "workspaceDelete") {
+      if (item) await browser.storage.local.set(Store.removeWorkspace(tasks, workspace, item.id));
+    } else if (action.type === "workspaceAdd" || item) {
       if (action.type === "delete" && tasks.some(t => t.parentId === action.id)) return;
       await browser.storage.local.set({ workspace: Store.workspaceApply(workspace, action, settings) });
     } else {

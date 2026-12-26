@@ -188,7 +188,7 @@ var Store = {
       title: "Sans titre", desc: "", folder: "", priority: s.prioDefault, state: s.defaultState,
       parentId: "", open: false, mails: [], scope: "linked", color: "#64748b", colorMails: false,
       includeChildren: true, archived: false, eventType: "meeting", eventStatus: "option", start: "", end: "", allDay: true,
-      location: "", calendarId: "", eventId: "", ...t,
+      location: "", calendarId: "", eventId: "", calendarRevision: 0, ...t,
       mails: Array.isArray(t.mails) ? t.mails : [],
     }));
   },
@@ -207,8 +207,10 @@ var Store = {
     }
     const item = list.find(t => t.id === a.id);
     if (!item) return list;
+    // Une lecture asynchrone de l'ancien agenda ne doit pas écraser un lien remplacé.
+    if (a.expectedCalendar && ((item.calendarId || "") !== a.expectedCalendar.calendarId || (item.eventId || "") !== a.expectedCalendar.eventId || (item.calendarRevision || 0) !== a.expectedCalendar.calendarRevision)) return list;
     if (a.type === "update") {
-      for (const k of ["title","desc","open","includeChildren","archived","eventType","eventStatus","start","end","allDay","location","calendarId","eventId"]) {
+      for (const k of ["title","desc","open","includeChildren","archived","eventType","eventStatus","start","end","allDay","location","calendarId","eventId","calendarRevision"]) {
         if (k in a) item[k] = a[k];
       }
       if ("parentId" in a) {
@@ -224,6 +226,22 @@ var Store = {
     // Pas de suppression en cascade : archiver est réversible. Suppression des objets vides seulement.
     else if (a.type === "delete" && !item.mails.length && !item.eventId && !list.some(t => t.parentId === item.id)) return list.filter(t => t.id !== item.id);
     return list;
+  },
+  // Suppression explicite du sous-arbre de production. Les tâches deviennent indépendantes.
+  workspaceSubtree(workspace, id) {
+    const ids = new Set();
+    const visit = key => {
+      if (ids.has(key) || !workspace.some(t => t.id === key)) return;
+      ids.add(key);
+      for (const t of workspace) if (t.parentId === key) visit(t.id);
+    };
+    visit(id);
+    return ids;
+  },
+  removeWorkspace(tasks, workspace, id) {
+    const ids = this.workspaceSubtree(workspace, id);
+    return { workspace: workspace.filter(t => !ids.has(t.id)),
+      tasks: tasks.map(t => ids.has(t.parentId) ? { ...t, parentId: "" } : t) };
   },
   collect(records, id, include = true) {
     const visited = new Set(), mails = new Map();

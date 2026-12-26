@@ -204,7 +204,7 @@ var Store = {
       title: "Sans titre", desc: "", folder: "", priority: s.prioDefault, state: s.defaultState,
       parentId: "", open: false, mails: [], scope: "linked", color: "#64748b", colorMails: false,
       includeChildren: true, archived: false, eventType: "meeting", eventStatus: "option", start: "", end: "", allDay: true,
-      location: "", calendarId: "", eventId: "", ...t,
+      location: "", calendarId: "", eventId: "", calendarRevision: 0, ...t,
       mails: Array.isArray(t.mails) ? t.mails : [],
     }));
   },
@@ -223,8 +223,10 @@ var Store = {
     }
     const item = list.find(t => t.id === a.id);
     if (!item) return list;
+    // Une lecture asynchrone de l'ancien agenda ne doit pas écraser un lien remplacé.
+    if (a.expectedCalendar && ((item.calendarId || "") !== a.expectedCalendar.calendarId || (item.eventId || "") !== a.expectedCalendar.eventId || (item.calendarRevision || 0) !== a.expectedCalendar.calendarRevision)) return list;
     if (a.type === "update") {
-      for (const k of ["title","desc","open","includeChildren","archived","eventType","eventStatus","start","end","allDay","location","calendarId","eventId"]) {
+      for (const k of ["title","desc","open","includeChildren","archived","eventType","eventStatus","start","end","allDay","location","calendarId","eventId","calendarRevision"]) {
         if (k in a) item[k] = a[k];
       }
       if ("parentId" in a) {
@@ -240,6 +242,22 @@ var Store = {
     // Pas de suppression en cascade : archiver est réversible. Suppression des objets vides seulement.
     else if (a.type === "delete" && !item.mails.length && !item.eventId && !list.some(t => t.parentId === item.id)) return list.filter(t => t.id !== item.id);
     return list;
+  },
+  // Suppression explicite du sous-arbre de production. Les tâches deviennent indépendantes.
+  workspaceSubtree(workspace, id) {
+    const ids = new Set();
+    const visit = key => {
+      if (ids.has(key) || !workspace.some(t => t.id === key)) return;
+      ids.add(key);
+      for (const t of workspace) if (t.parentId === key) visit(t.id);
+    };
+    visit(id);
+    return ids;
+  },
+  removeWorkspace(tasks, workspace, id) {
+    const ids = this.workspaceSubtree(workspace, id);
+    return { workspace: workspace.filter(t => !ids.has(t.id)),
+      tasks: tasks.map(t => ids.has(t.parentId) ? { ...t, parentId: "" } : t) };
   },
   collect(records, id, include = true) {
     const visited = new Set(), mails = new Map();
@@ -381,7 +399,7 @@ return Store;
     })();
     // </store>
     // <css>
-    const CSS = "/* Le panneau conserve le thème et le redimensionnement de Thunderbird. */\n#folderPane > #folderTree { flex: 1 1 0; min-height: 0; }\n#tm-split { flex: 0 0 7px; touch-action: none; cursor: ns-resize; border-top: 1px solid color-mix(in srgb, currentColor 20%, transparent); }\n#tm-panel { --tm-border: color-mix(in srgb, currentColor 15%, transparent); --tm-soft: color-mix(in srgb, currentColor 5%, transparent); flex: 0 1 auto; display: flex; flex-direction: column; min-height: 80px; overflow: hidden; font-size: .95em; gap: 5px; padding: 0 5px 5px; }\n#tm-panel .tm-head { display: flex; gap: 5px; align-items: center; padding: 0 2px; flex: none; }\n#tm-panel .tm-head input[type=text] { flex: 1; min-width: 0; }\n#tm-panel input:not([type=checkbox]), #tm-panel textarea { min-width: 0; border: 1px solid var(--tm-border); border-radius: 6px; background: var(--tm-soft); color: inherit; padding: 5px; font: inherit; box-sizing: border-box; }\n#tm-panel .tm-search { flex: none; margin: 0 2px; }\n#tm-panel .tm-list { flex: 1 1 0; min-height: 0; overflow: auto; padding: 0 1px 5px; }\n#tm-panel .tm-task { border: 1px solid transparent; border-inline-start: 4px solid var(--tm-task-color, #64748b); border-radius: 4px; padding: 0 3px; margin: 0 0 2px; }\n#tm-panel .tm-task.open { border-color: var(--tm-border); border-inline-start-color: var(--tm-task-color, #64748b); padding-bottom: 7px; margin: 4px 0; background: var(--tm-soft); }\n#tm-panel .tm-task.tm-active { background: color-mix(in srgb, var(--tm-task-color) 18%, transparent); }\n#tm-panel .tm-row { display: flex; align-items: center; gap: 5px; min-width: 0; }\n/* Une seule ligne par tâche repliée : mails, priorité, état, titre, échéance. */\n#tm-panel .tm-line { cursor: pointer; min-height: 25px; }\n#tm-panel .tm-line:hover { background: color-mix(in srgb, currentColor 10%, transparent); border-radius: 4px; }\n#tm-panel .tm-title { flex: 1; min-width: 3em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }\n#tm-panel .done .tm-title { text-decoration: line-through; opacity: .6; }\n#tm-panel .tm-btn { background: transparent; border: 1px solid transparent; border-radius: 5px; color: inherit; cursor: pointer; padding: 4px 5px; min-width: 0; margin: 0; font: inherit; }\n#tm-panel .tm-btn:hover { background: var(--tm-soft); border-color: var(--tm-border); }\n#tm-panel .tm-btn:focus-visible, #tm-panel .tm-swatch:focus-visible { outline: 2px solid #3b82f6; outline-offset: 1px; }\n#tm-panel .tm-filter { flex: none; min-width: 2.7em; padding: 1px 3px; text-align: center; }\n#tm-panel .tm-filter.on, #tm-panel .tm-banner { background: #2563a6; color: white; border-radius: 6px; }\n#tm-panel .tm-banner { flex: none; text-align: start; padding: 6px 8px; border: 0; margin: 0 2px; cursor: pointer; font: inherit; white-space: normal; }\n#tm-panel .tm-banner[hidden], #tm-panel .tm-warning[hidden], #tm-panel .tm-wide[hidden] { display: none; }\n#tm-panel .tm-warning { flex: none; margin: 0 2px; text-align: start; color: #e0393e; font-weight: bold; }\n#tm-panel .tm-wide { flex: none; display: flex; flex-wrap: wrap; gap: 1px 14px; padding: 3px 7px; border: 1px solid var(--tm-border); border-radius: 6px; margin: 0 2px; background: var(--tm-soft); }\n#tm-panel .tm-card-options { display: flex; flex-wrap: wrap; gap: 1px 14px; }\n#tm-panel .tm-card-options input { accent-color: var(--tm-task-color); }\n#tm-panel .tm-check { display: flex; align-items: center; gap: 6px; font-size: .92em; cursor: pointer; padding: 2px 0; }\n#tm-panel .tm-check input { flex: none; margin: 0; accent-color: #2563a6; }\n#tm-panel .tm-palette { display: flex; flex-wrap: wrap; gap: 5px; padding: 3px 0; }\n#tm-panel .tm-swatch { appearance: none !important; box-sizing: border-box !important; flex: 0 0 22px !important; width: 22px !important; min-width: 22px !important; max-width: 22px !important; height: 22px !important; min-height: 22px !important; max-height: 22px !important; display: inline-flex; align-items: center; justify-content: center; line-height: 1; border: 1px solid var(--tm-border); border-radius: 50%; color: white; font-weight: bold; cursor: pointer; margin: 0; padding: 0; }\n#tm-panel .tm-swatch[aria-pressed=true] { outline: 2px solid CanvasText; outline-offset: 2px; }\n#tm-panel .tm-badge { flex: none; min-width: 1.7em; text-align: center; color: white; font-weight: bold; border-radius: 3px; }\n#tm-panel .tm-state { flex: none; width: 4em; font-size: .88em; opacity: .85; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }\n#tm-panel .tm-date { flex: none; font-size: .88em; opacity: .85; }\n#tm-panel .soon, #tm-panel .late { opacity: 1; }\n#tm-panel .soon { color: #d97706; font-weight: bold; }\n#tm-panel .late { color: #e0393e; font-weight: bold; }\n#tm-panel .tm-field { margin: 5px 0; }\n#tm-panel .tm-field > span:first-child { width: 5.7em; flex: none; opacity: .8; font-size: .9em; }\n#tm-panel .tm-field > :last-child { flex: 1; min-width: 0; }\n#tm-panel .tm-views menulist { flex: 1; min-width: 0; margin: 0; }\n#tm-panel .tm-field menulist { min-width: 0; margin: 0; font-size: .9em; }\n#tm-panel .tm-desc { width: 100%; resize: vertical; font-size: .9em; }\n#tm-panel .tm-folder { font-size: .85em; opacity: .8; margin: 5px 0; }\n#tm-panel .tm-mail { display: flex; align-items: center; gap: 4px; padding: 3px 5px; margin: 3px 0; border-radius: 4px; background: var(--tm-soft); cursor: pointer; }\n#tm-panel .tm-mail span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n#tm-panel .tm-mail:hover span { text-decoration: underline; }\n#tm-panel .tm-transfer { font-size: .9em; }\n#tm-panel .tm-delete { font-size: .85em; color: #d54848; }\n#tm-panel .tm-drop { outline: 2px dashed #3b82f6; outline-offset: -2px; }\n#tm-panel .tm-empty { padding: 8px; opacity: .7; }\n/* Les lignes recyclées par Thunderbird sont recolorées selon leur index courant. */\n#threadTree [data-tm-colored] { box-shadow: inset 4px 0 var(--tm-mail-color); }\n#threadTree [data-tm-colored]:not(.selected):not([aria-selected=true]):not(:hover) { background-color: color-mix(in srgb, var(--tm-mail-color) 13%, transparent) !important; }\n#tm-panel .tm-heading { font-weight: 700; font-size: 1em; padding: 2px 3px; }\n#threadTree [data-tm-colored] > td:first-child { box-shadow: inset 3px 0 var(--tm-mail-color); }\n#tm-panel .tm-check[hidden] { display: none !important; }\n#tm-panel .tm-mail.tm-mail-painted { border-inline-start: 3px solid var(--tm-task-color); background: color-mix(in srgb, var(--tm-task-color) 13%, transparent); }\n#tm-panel .tm-scope-error { flex-basis: 100%; color: #e87979; font-size: .85em; white-space: normal; overflow-wrap: anywhere; }\n#tm-panel .tm-scope-error[hidden] { display: none; }\n/* V2 — panneau compact, couleurs adaptées au thème Thunderbird. */\n#tm-panel { gap: 7px; padding: 3px 7px 7px; }\n#tm-panel [hidden] { display: none !important; }\n#tm-panel .tm-heading { font-size: 1.15em; font-weight: 700; }\n#tm-panel .tm-tabs { display:flex; flex:none; gap:4px; }\n#tm-panel .tm-tab { flex:1; min-width:0; border:0; border-radius:6px; background:var(--tm-soft); color:inherit; font:inherit; padding:7px 2px; cursor:pointer; }\n#tm-panel .tm-tab[aria-pressed=true], #tm-panel .tm-primary { background:#255e9b; color:white; border-radius:6px; }\n#tm-panel .tm-primary { width:100%; margin-top:4px; padding:7px; }\n#tm-panel .tm-badge { color:inherit; background:var(--tm-soft); font-weight:normal; }\n#tm-panel .tm-workspace { display:flex; flex-direction:column; gap:7px; }\n#tm-panel .tm-work-card { display:flex; flex-direction:column; gap:6px; padding:8px; border:1px solid var(--tm-border); border-inline-start:3px solid var(--tm-task-color); border-radius:8px; background:var(--tm-soft); min-width:0; }\n#tm-panel .tm-work-card.tm-active { border-color:var(--tm-task-color); }\n#tm-panel .tm-work-card .tm-work-card { padding:7px 5px; }\n#tm-panel .tm-work-card .tm-title { text-align:start; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; padding:2px; }\n#tm-panel .tm-muted { opacity:.75; font-size:.86em; overflow-wrap:anywhere; }\n#tm-panel .tm-counts { display:flex; flex-wrap:wrap; gap:8px; font-size:.88em; opacity:.85; }\n#tm-panel .tm-status { font-size:.83em; background:color-mix(in srgb,#22a06b 18%,transparent); border-radius:8px; padding:3px 5px; white-space:nowrap; }\n#tm-panel .tm-section { display:flex; align-items:center; gap:4px; font-weight:600; border-top:1px solid var(--tm-border); padding-top:5px; flex-wrap:wrap; }\n#tm-panel .tm-section > span:first-child { flex:1; }\n#tm-panel .tm-section .tm-btn { font-weight:normal; }\n#tm-panel .tm-vfield { display:flex; flex-wrap:wrap; align-items:center; gap:4px; }\n#tm-panel .tm-vfield > span { flex:0 0 4.8em; }\n#tm-panel .tm-vfield > input, #tm-panel .tm-vfield > menulist { flex:1; min-width:0; }\n#tm-panel .tm-vfield > input[type=color] { flex:0 0 46px; height:26px; padding:1px; }\n#tm-panel .tm-work-card textarea { resize:vertical; width:100%; }\n#tm-panel .tm-work-mails { display:flex; flex-direction:column; border-radius:5px; padding:4px; background:var(--tm-soft); gap:3px; }\n#tm-panel .tm-work-mails .tm-card-options { display:flex; flex-direction:column; gap:0; }\n#tm-panel .tm-work-mails > .tm-btn { align-self:start; }\n#tm-panel .tm-task-row, #tm-panel .tm-event-line { display:flex; align-items:center; gap:4px; min-width:0; }\n#tm-panel .tm-task-row.done .tm-title { text-decoration:line-through; opacity:.65; }\n#tm-panel .tm-event-date { font-size:.85em; font-weight:600; padding:4px; border-radius:4px; background:var(--tm-soft); flex:none; }\n#tm-panel .tm-event-icon { font-size:1.15em; flex:none; }\n#tm-panel .tm-event-main { display:flex; flex-direction:column; flex:1; min-width:0; }\n#tm-panel .tm-event-main .tm-btn { text-align:start; }\n";
+    const CSS = "/* Le panneau conserve le thème et le redimensionnement de Thunderbird. */\n#folderPane > #folderTree { flex: 1 1 0; min-height: 0; }\n#tm-split { flex: 0 0 7px; touch-action: none; cursor: ns-resize; border-top: 1px solid color-mix(in srgb, currentColor 20%, transparent); }\n#tm-panel { --tm-border: color-mix(in srgb, currentColor 15%, transparent); --tm-soft: color-mix(in srgb, currentColor 5%, transparent); flex: 0 1 auto; display: flex; flex-direction: column; min-height: 80px; overflow: hidden; font-size: .95em; gap: 5px; padding: 0 5px 5px; }\n#tm-panel .tm-head { display: flex; gap: 5px; align-items: center; padding: 0 2px; flex: none; }\n#tm-panel .tm-head input[type=text] { flex: 1; min-width: 0; }\n#tm-panel input:not([type=checkbox]), #tm-panel textarea { min-width: 0; border: 1px solid var(--tm-border); border-radius: 6px; background: var(--tm-soft); color: inherit; padding: 5px; font: inherit; box-sizing: border-box; }\n#tm-panel .tm-search { flex: none; margin: 0 2px; }\n#tm-panel .tm-list { flex: 1 1 0; min-height: 0; overflow: auto; padding: 0 1px 5px; }\n#tm-panel .tm-task { border: 1px solid transparent; border-inline-start: 4px solid var(--tm-task-color, #64748b); border-radius: 4px; padding: 0 3px; margin: 0 0 2px; }\n#tm-panel .tm-task.open { border-color: var(--tm-border); border-inline-start-color: var(--tm-task-color, #64748b); padding-bottom: 7px; margin: 4px 0; background: var(--tm-soft); }\n#tm-panel .tm-task.tm-active { background: color-mix(in srgb, var(--tm-task-color) 18%, transparent); }\n#tm-panel .tm-row { display: flex; align-items: center; gap: 5px; min-width: 0; }\n/* Une seule ligne par tâche repliée : mails, priorité, état, titre, échéance. */\n#tm-panel .tm-line { cursor: pointer; min-height: 25px; }\n#tm-panel .tm-line:hover { background: color-mix(in srgb, currentColor 10%, transparent); border-radius: 4px; }\n#tm-panel .tm-title { flex: 1; min-width: 3em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }\n#tm-panel .done .tm-title { text-decoration: line-through; opacity: .6; }\n#tm-panel .tm-btn { background: transparent; border: 1px solid transparent; border-radius: 5px; color: inherit; cursor: pointer; padding: 4px 5px; min-width: 0; margin: 0; font: inherit; }\n#tm-panel .tm-btn:hover { background: var(--tm-soft); border-color: var(--tm-border); }\n#tm-panel .tm-btn:focus-visible, #tm-panel .tm-swatch:focus-visible { outline: 2px solid #3b82f6; outline-offset: 1px; }\n#tm-panel .tm-filter { flex: none; min-width: 2.7em; padding: 1px 3px; text-align: center; }\n#tm-panel .tm-filter.on, #tm-panel .tm-banner { background: #2563a6; color: white; border-radius: 6px; }\n#tm-panel .tm-banner { flex: none; text-align: start; padding: 6px 8px; border: 0; margin: 0 2px; cursor: pointer; font: inherit; white-space: normal; }\n#tm-panel .tm-banner[hidden], #tm-panel .tm-warning[hidden], #tm-panel .tm-wide[hidden] { display: none; }\n#tm-panel .tm-warning { flex: none; margin: 0 2px; text-align: start; color: #e0393e; font-weight: bold; }\n#tm-panel .tm-wide { flex: none; display: flex; flex-wrap: wrap; gap: 1px 14px; padding: 3px 7px; border: 1px solid var(--tm-border); border-radius: 6px; margin: 0 2px; background: var(--tm-soft); }\n#tm-panel .tm-card-options { display: flex; flex-wrap: wrap; gap: 1px 14px; }\n#tm-panel .tm-card-options input { accent-color: var(--tm-task-color); }\n#tm-panel .tm-check { display: flex; align-items: center; gap: 6px; font-size: .92em; cursor: pointer; padding: 2px 0; }\n#tm-panel .tm-check input { flex: none; margin: 0; accent-color: #2563a6; }\n#tm-panel .tm-palette { display: flex; flex-wrap: wrap; gap: 5px; padding: 3px 0; }\n#tm-panel .tm-swatch { appearance: none !important; box-sizing: border-box !important; flex: 0 0 22px !important; width: 22px !important; min-width: 22px !important; max-width: 22px !important; height: 22px !important; min-height: 22px !important; max-height: 22px !important; display: inline-flex; align-items: center; justify-content: center; line-height: 1; border: 1px solid var(--tm-border); border-radius: 50%; color: white; font-weight: bold; cursor: pointer; margin: 0; padding: 0; }\n#tm-panel .tm-swatch[aria-pressed=true] { outline: 2px solid CanvasText; outline-offset: 2px; }\n#tm-panel .tm-badge { flex: none; min-width: 1.7em; text-align: center; color: white; font-weight: bold; border-radius: 3px; }\n#tm-panel .tm-state { flex: none; width: 4em; font-size: .88em; opacity: .85; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }\n#tm-panel .tm-date { flex: none; font-size: .88em; opacity: .85; }\n#tm-panel .soon, #tm-panel .late { opacity: 1; }\n#tm-panel .soon { color: #d97706; font-weight: bold; }\n#tm-panel .late { color: #e0393e; font-weight: bold; }\n#tm-panel .tm-field { margin: 5px 0; }\n#tm-panel .tm-field > span:first-child { width: 5.7em; flex: none; opacity: .8; font-size: .9em; }\n#tm-panel .tm-field > :last-child { flex: 1; min-width: 0; }\n#tm-panel .tm-views menulist { flex: 1; min-width: 0; margin: 0; }\n#tm-panel .tm-field menulist { min-width: 0; margin: 0; font-size: .9em; }\n#tm-panel .tm-desc { width: 100%; resize: vertical; font-size: .9em; }\n#tm-panel .tm-folder { font-size: .85em; opacity: .8; margin: 5px 0; }\n#tm-panel .tm-mail { display: flex; align-items: center; gap: 4px; padding: 3px 5px; margin: 3px 0; border-radius: 4px; background: var(--tm-soft); cursor: pointer; }\n#tm-panel .tm-mail span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n#tm-panel .tm-mail:hover span { text-decoration: underline; }\n#tm-panel .tm-transfer { font-size: .9em; }\n#tm-panel .tm-delete { font-size: .85em; color: #d54848; }\n#tm-panel .tm-drop { outline: 2px dashed #3b82f6; outline-offset: -2px; }\n#tm-panel .tm-empty { padding: 8px; opacity: .7; }\n/* Les lignes recyclées par Thunderbird sont recolorées selon leur index courant. */\n#threadTree [data-tm-colored] { box-shadow: inset 4px 0 var(--tm-mail-color); }\n#threadTree [data-tm-colored]:not(.selected):not([aria-selected=true]):not(:hover) { background-color: color-mix(in srgb, var(--tm-mail-color) 13%, transparent) !important; }\n#tm-panel .tm-heading { font-weight: 700; font-size: 1em; padding: 2px 3px; }\n#threadTree [data-tm-colored] > td:first-child { box-shadow: inset 3px 0 var(--tm-mail-color); }\n#tm-panel .tm-check[hidden] { display: none !important; }\n#tm-panel .tm-mail.tm-mail-painted { border-inline-start: 3px solid var(--tm-task-color); background: color-mix(in srgb, var(--tm-task-color) 13%, transparent); }\n#tm-panel .tm-scope-error { flex-basis: 100%; color: #e87979; font-size: .85em; white-space: normal; overflow-wrap: anywhere; }\n#tm-panel .tm-scope-error[hidden] { display: none; }\n/* V2 — panneau compact, couleurs adaptées au thème Thunderbird. */\n#tm-panel { gap: 7px; padding: 3px 7px 7px; }\n#tm-panel [hidden] { display: none !important; }\n#tm-panel .tm-heading { font-size: 1.15em; font-weight: 700; }\n#tm-panel .tm-tabs { display:flex; flex:none; gap:4px; }\n#tm-panel .tm-tab { flex:1; min-width:0; border:0; border-radius:6px; background:var(--tm-soft); color:inherit; font:inherit; padding:7px 2px; cursor:pointer; }\n#tm-panel .tm-tab[aria-pressed=true], #tm-panel .tm-primary { background:#255e9b; color:white; border-radius:6px; }\n#tm-panel .tm-primary { width:100%; margin-top:4px; padding:7px; }\n#tm-panel .tm-badge { color:inherit; background:var(--tm-soft); font-weight:normal; }\n#tm-panel .tm-workspace { display:flex; flex-direction:column; gap:7px; }\n#tm-panel .tm-work-card { display:flex; flex-direction:column; gap:6px; padding:8px; border:1px solid var(--tm-border); border-inline-start:3px solid var(--tm-task-color); border-radius:8px; background:var(--tm-soft); min-width:0; }\n#tm-panel .tm-work-card.tm-active { border-color:var(--tm-task-color); }\n#tm-panel .tm-work-card .tm-work-card { padding:7px 5px; }\n#tm-panel .tm-work-card .tm-title { text-align:start; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; padding:2px; }\n#tm-panel .tm-muted { opacity:.75; font-size:.86em; overflow-wrap:anywhere; }\n#tm-panel .tm-counts { display:flex; flex-wrap:wrap; gap:8px; font-size:.88em; opacity:.85; }\n#tm-panel .tm-status { font-size:.83em; background:color-mix(in srgb,#22a06b 18%,transparent); border-radius:8px; padding:3px 5px; white-space:nowrap; }\n#tm-panel .tm-section { display:flex; align-items:center; gap:4px; font-weight:600; border-top:1px solid var(--tm-border); padding-top:5px; flex-wrap:wrap; }\n#tm-panel .tm-section > span:first-child { flex:1; }\n#tm-panel .tm-section .tm-btn { font-weight:normal; }\n#tm-panel .tm-vfield { display:flex; flex-wrap:wrap; align-items:center; gap:4px; }\n#tm-panel .tm-vfield > span { flex:0 0 4.8em; }\n#tm-panel .tm-vfield > input, #tm-panel .tm-vfield > menulist { flex:1; min-width:0; }\n#tm-panel .tm-vfield > input[type=color] { flex:0 0 46px; height:26px; padding:1px; }\n#tm-panel .tm-work-card textarea { resize:vertical; width:100%; }\n#tm-panel .tm-work-mails { display:flex; flex-direction:column; border-radius:5px; padding:4px; background:var(--tm-soft); gap:3px; }\n#tm-panel .tm-work-mails .tm-card-options { display:flex; flex-direction:column; gap:0; }\n#tm-panel .tm-work-mails > .tm-btn { align-self:start; }\n#tm-panel .tm-task-row, #tm-panel .tm-event-line { display:flex; align-items:center; gap:4px; min-width:0; }\n#tm-panel .tm-task-row.done .tm-title { text-decoration:line-through; opacity:.65; }\n#tm-panel .tm-event-date { font-size:.85em; font-weight:600; padding:4px; border-radius:4px; background:var(--tm-soft); flex:none; }\n#tm-panel .tm-event-icon { font-size:1.15em; flex:none; }\n#tm-panel .tm-event-main { display:flex; flex-direction:column; flex:1; min-width:0; }\n#tm-panel .tm-event-main .tm-btn { text-align:start; }\n\n#tm-panel .tm-wrap { flex-wrap:wrap; }\n#tm-panel .tm-calendar-missing { color:inherit; border-inline-start:3px solid #d97706; padding:4px 6px; background:var(--tm-soft); font-size:.9em; }\n#tm-panel .tm-work-card .tm-delete { color: #d54848; }\n";
     // </css>
     const COLUMN = "tachesMails";
     const termId = `tachesmails#link-${Date.now()}`;
@@ -1087,6 +1105,19 @@ return Store;
       if(title) send({type:"workspaceAdd",kind,parentId,title,start:kind==="event"?today():"",end:kind==="event"?today():""});
     }
     function updateEntry(id, change) { send({type:"update",id,...change}); }
+    function deleteEntry(win,t) {
+      const workspace = records.filter(r=>Store.kind(r)!=="task");
+      const ids=Store.workspaceSubtree(workspace,t.id);
+      if(!ids.size) return;
+      const children=workspace.filter(r=>ids.has(r.id)&&r.id!==t.id);
+      const projects=children.filter(r=>r.kind==="project").length;
+      const events=children.filter(r=>r.kind==="event").length;
+      const kept=records.filter(r=>Store.kind(r)==="task"&&ids.has(r.parentId)).length;
+      const label={client:"le client",project:"le projet",event:"l’événement"}[t.kind];
+      const detail=[projects?`${projects} projet(s) associé(s)`:"",events?`${events} événement(s) du module`:""].filter(Boolean).join(" et ");
+      const msg=`Supprimer ${label} « ${t.title} »${detail?" et "+detail:""} ?\n\nLes associations de mails et les notes des fiches supprimées seront perdues.${kept?`\n${kept} tâche(s) seront conservées en tant que tâches indépendantes.`:""}\nAucun mail ni événement de l’agenda Thunderbird ou Google ne sera supprimé.`;
+      if(Services.prompt.confirm(win,"Tâches & Mails",msg))send({type:"workspaceDelete",id:t.id});
+    }
     function calendarApi() {
       return ChromeUtils.importESModule("resource:///modules/calendar/calUtils.sys.mjs").cal;
     }
@@ -1106,16 +1137,43 @@ return Store;
       return dt;
     }
     const calendarJobs=new Set();
-    async function publishEvent(win,t,calendarId) {
+    const missingCalendarEvents=new Map();
+    const calendarIdentity=t=>({calendarId:t.calendarId||"",eventId:t.eventId||"",calendarRevision:t.calendarRevision||0});
+    const identityKey=t=>JSON.stringify(calendarIdentity(t));
+    const sameCalendar=(a,b)=>a&&b&&identityKey(a)===identityKey(b);
+    const isCalendarMissing=t=>missingCalendarEvents.get(t.id)===identityKey(t);
+    const setCalendarMissing=(t,missing)=>{
+      const current=records.find(r=>r.id===t.id);
+      if(current&&!sameCalendar(current,t))return;
+      const before=isCalendarMissing(t);
+      if(missing)missingCalendarEvents.set(t.id,identityKey(t));
+      else missingCalendarEvents.delete(t.id);
+      if(before!==missing)for(const win of panes.keys())render(win);
+    };
+    function updateCalendar(t,change) {updateEntry(t.id,{expectedCalendar:calendarIdentity(t),...change});}
+    function unlinkCalendar(win,t) {
+      if(calendarJobs.has(t.id))return;
+      if(!Services.prompt.confirm(win,"Agenda","Délier cet événement du calendrier ?\nLa fiche et ses mails sont conservés. Si l’événement existe encore dans le calendrier, il n’est pas supprimé."))return;
+      updateCalendar(t,{eventId:"",calendarRevision:(t.calendarRevision||0)+1});
+      setCalendarMissing(t,false);
+    }
+    async function publishEvent(win,t,calendarId,recreate=false) {
       if(calendarJobs.has(t.id)) return;
       calendarJobs.add(t.id);
       try {
         const cal=calendarApi(), calendar=calendarList().find(c=>c.id===calendarId);
         if(!calendar) throw new Error("Aucun agenda modifiable sélectionné.");
-        if(t.eventId) throw new Error("Cet événement est déjà lié à un agenda.");
+        if(recreate) {
+          if(!t.eventId||t.calendarId!==calendarId)throw new Error("Le lien a changé. Actualisez la fiche.");
+          if(Services.io?.offline||calendar.getProperty("disabled"))throw new Error("Agenda indisponible : réessayez après synchronisation.");
+          const old=await calendar.getItem(t.eventId);
+          if(old){setCalendarMissing(t,false);throw new Error("L’événement existe encore dans l’agenda : aucun doublon créé.");}
+          if(!Services.prompt.confirm(win,"Agenda","L’événement est introuvable. Le recréer dans l’agenda avec les informations de cette fiche ?"))return;
+        } else if(t.eventId) throw new Error("Cet événement est déjà lié à un agenda.");
         const start=dateValue(cal,t.start,t.allDay), end=dateValue(cal,t.end,t.allDay,true);
         if(start.compare(end)>=0) throw new Error("La fin doit être après le début.");
-        const uid=`${t.id}@taches-mails`;
+        const revision=(t.calendarRevision||0)+(recreate?1:0);
+        const uid=`${t.id}${revision?`-r${revision}`:""}@taches-mails`;
         let saved=await calendar.getItem(uid);
         if(!saved) {
           const item=typeof cal.createEvent==="function" ? cal.createEvent() : new (ChromeUtils.importESModule("resource:///modules/CalEvent.sys.mjs").CalEvent)(); item.id=uid; item.calendar=calendar; item.title=t.title;
@@ -1124,22 +1182,25 @@ return Store;
           item.setProperty("STATUS",t.eventStatus==="option"?"TENTATIVE":"CONFIRMED");
           saved=await calendar.addItem(item);
         }
-        updateEntry(t.id,{calendarId:calendar.id,eventId:saved?.id||uid});
+        updateCalendar(t,{calendarId:calendar.id,eventId:saved?.id||uid,calendarRevision:revision});
+        setCalendarMissing(t,false);
       } catch(error) { Services.prompt.alert(win,"Agenda",String(error.message||error)); }
       finally { calendarJobs.delete(t.id); }
     }
     async function readEvent(win,t,edit=false) {
       try {
         const cal=calendarApi(), calendar=cal.manager.getCalendarById(t.calendarId);
-        const item=await calendar?.getItem(t.eventId);
-        if(!item) throw new Error("Événement introuvable dans l’agenda. Aucun lien n’a été supprimé.");
+        if(!calendar||calendar.getProperty("disabled")||Services.io?.offline)throw new Error("Agenda indisponible. Le lien est conservé.");
+        const item=await calendar.getItem(t.eventId);
+        setCalendarMissing(t,!item);
+        if(!item) return; // il est possible de recréer ou délier depuis la fiche
         if(edit) {
           const main=Services.wm.getMostRecentWindow("mail:3pane");
           if(typeof main?.modifyEventWithDialog!=="function") throw new Error("Éditeur indisponible : ouvrez l’événement dans l’agenda Thunderbird.");
           main.modifyEventWithDialog(item,true); return;
         }
         const patch=eventSnapshot(cal,item,t);
-        if(Object.keys(patch).some(k=>patch[k]!==t[k]))updateEntry(t.id,patch);
+        if(Object.keys(patch).some(k=>patch[k]!==t[k]))updateCalendar(t,patch);
       } catch(error) { Services.prompt.alert(win,"Agenda",String(error.message||error)); }
     }
     function eventSnapshot(cal,item,t) {
@@ -1160,10 +1221,12 @@ return Store;
         for(const t of records.filter(r=>r.kind==="event"&&r.eventId)) {
           try {
             const calendar=cal.manager.getCalendarById(t.calendarId);
-            const item=await calendar?.getItem(t.eventId);
-            if(!item)continue; // aucune suppression automatique, même hors ligne
+            if(!calendar||calendar.getProperty("disabled")||Services.io?.offline)continue;
+            const item=await calendar.getItem(t.eventId);
+            setCalendarMissing(t,!item);
+            if(!item)continue; // seul un choix explicite retire ou recrée le lien
             const patch=eventSnapshot(cal,item,t);
-            if(Object.keys(patch).some(k=>patch[k]!==t[k]))updateEntry(t.id,patch);
+            if(Object.keys(patch).some(k=>patch[k]!==t[k]))updateCalendar(t,patch);
           } catch(error) { console.warn("Tâches & Mails : actualisation agenda",error); }
         }
       } catch(error) { console.warn("Tâches & Mails : agenda indisponible",error); }
@@ -1182,7 +1245,8 @@ return Store;
         const labels=items.map(i=>`${i.startDate.icalString.slice(0,8)} · ${i.title}`);
         if(Services.prompt.select(win,"Associer un événement","Événement existant",labels,chosen)) {
           const item=items[chosen.value];
-          updateEntry(t.id,{calendarId,eventId:item.id,...eventSnapshot(cal,item,t)});
+          updateCalendar(t,{calendarId,eventId:item.id,...eventSnapshot(cal,item,t)});
+          setCalendarMissing(t,false);
         }
       } catch(error) { Services.prompt.alert(win,"Agenda",String(error.message||error)); }
     }
@@ -1230,10 +1294,15 @@ return Store;
           field("Titre",input(t,"title","text",linked)),field("Lieu",input(t,"location","text",linked)),
           el("label",{className:"tm-check"},el("input",{type:"checkbox",checked:t.allDay,disabled:linked,onchange:e=>{const allDay=e.target.checked;update(t,{allDay,start:allDay?t.start.slice(0,10):t.start.slice(0,10)+"T09:00",end:allDay?t.end.slice(0,10):t.end.slice(0,10)+"T10:00"});}}),"Journée entière"),
           field("Début",dateInput("start")),field("Fin",dateInput("end")),el("textarea",{rows:2,value:t.desc||"",disabled:linked,placeholder:"Notes",onchange:e=>update(t,{desc:e.target.value})}),mailDetails(t));
-        if(linked) box.append(div("tm-row",btn("Ouvrir dans l’agenda",()=>readEvent(win,t,true)),btn("↻ Actualiser",()=>readEvent(win,t))));
+        if(linked) {
+          const missing=isCalendarMissing(t);
+          if(missing)box.append(text("Événement introuvable dans l’agenda. La fiche est conservée.","tm-calendar-missing"),btn("Réajouter à l’agenda",()=>publishEvent(win,t,t.calendarId,true),"Recréer après vérification de l’ancien lien","tm-primary"));
+          box.append(div("tm-row tm-wrap",...(missing?[]:[btn("Ouvrir dans l’agenda",()=>readEvent(win,t,true))]),btn("↻ Actualiser",()=>readEvent(win,t)),btn("Délier de l’agenda",()=>unlinkCalendar(win,t),"Conserver la fiche sans liaison au calendrier")));
+        }
         else {const cals=calendarList();const selected=cals.find(c=>c.id===t.calendarId)?.id||cals[0]?.id||"";
           if(cals.length) box.append(field("Agenda",menu(doc,cals.map(c=>[c.id,c.name]),selected,v=>update(t,{calendarId:v}))),btn("Ajouter à l’agenda",()=>publishEvent(win,records.find(r=>r.id===t.id)||t,selected),"Créer un événement dans l’agenda choisi","tm-primary"),btn("Associer un événement existant",()=>linkExistingEvent(win,t,selected),"Chercher les événements du mois à partir de la date de début"));
           else box.append(text("Aucun agenda modifiable. Configurez un agenda dans Thunderbird, puis revenez ici.","tm-muted"));}
+        box.append(btn("Supprimer l’événement",()=>deleteEntry(win,t),"Supprimer uniquement la fiche du module","tm-delete"));
         return box;
       };
       const projectCard=t=>{
@@ -1241,7 +1310,7 @@ return Store;
         const head=div("tm-row",btn(t.open?"▾":"▸",()=>update(t,{open:!t.open})),btn(t.title,()=>update(t,{open:!t.open}),"Déplier le projet","tm-title"),text(t.archived?"Archivé":"En cours","tm-status"),filter(t));
         const box=card(t,head,div("tm-counts",text(`${tt.filter(x=>Store.isClosed(x,settings)).length}/${tt.length} tâches`),text(`${ee.length} événements`)));
         if(!t.open)return box;
-        box.append(div("tm-row",text(projectLabel(t).split(" · ")[0],"tm-muted tm-title"),btn("⚙",()=>{state.editId=state.editId===t.id?"":t.id;render(win);},"Modifier le projet")),...(state.editId===t.id?[field("Titre",input(t,"title")),field("Couleur",color(t)),notes(t)]:t.desc?[text(t.desc,"tm-muted")]:[]),mailDetails(t),div("tm-section",text("Tâches"),btn("+ Tâche",()=>{const title=askName(win,"Titre de la tâche");if(title)send({type:"add",title,parentId:t.id,folder:currentFolder(win)?.URI||""});})),...tt.map(rowTask),div("tm-section",text("Planning du projet"),btn("+ Événement",()=>addEntry(win,"event",t.id))),...ee.sort((a,b)=>a.start.localeCompare(b.start)).map(eventCard),btn("Filtrer les mails du projet",()=>toggleFilter(win,t.id),"","tm-primary"),btn(t.archived?"Réactiver le projet":"Archiver le projet",()=>update(t,{archived:!t.archived})));
+        box.append(div("tm-row",text(projectLabel(t).split(" · ")[0],"tm-muted tm-title"),btn("⚙",()=>{state.editId=state.editId===t.id?"":t.id;render(win);},"Modifier le projet")),...(state.editId===t.id?[field("Titre",input(t,"title")),field("Couleur",color(t)),notes(t)]:t.desc?[text(t.desc,"tm-muted")]:[]),mailDetails(t),div("tm-section",text("Tâches"),btn("+ Tâche",()=>{const title=askName(win,"Titre de la tâche");if(title)send({type:"add",title,parentId:t.id,folder:currentFolder(win)?.URI||""});})),...tt.map(rowTask),div("tm-section",text("Planning du projet"),btn("+ Événement",()=>addEntry(win,"event",t.id))),...ee.sort((a,b)=>a.start.localeCompare(b.start)).map(eventCard),btn("Filtrer les mails du projet",()=>toggleFilter(win,t.id),"","tm-primary"),div("tm-row tm-wrap",btn(t.archived?"Réactiver le projet":"Archiver le projet",()=>update(t,{archived:!t.archived})),btn("Supprimer le projet",()=>deleteEntry(win,t),"Les tâches restent indépendantes","tm-delete")));
         return box;
       };
       const q=search.trim().toLowerCase();const matches=t=>!q||`${t.title} ${t.desc} ${t.mails.map(m=>m.subject).join(" ")}`.toLowerCase().includes(q);
@@ -1256,7 +1325,7 @@ return Store;
         if(!clients.length)body.append(text("Créez un client pour organiser vos projets et leurs mails.","tm-empty"));
         for(const c of clients){const all=children(c.id,"project"),pp=all.filter(p=>!!p.archived===!!state.archived&&(matches(c)||matches(p)||records.some(t=>t.parentId===p.id&&matches(t))));if(q&&!matches(c)&&!pp.length)continue;
           const client=card(c,div("tm-row",btn(c.open?"▾":"▸",()=>update(c,{open:!c.open})),btn(c.title,()=>update(c,{open:!c.open}),"Déplier le client","tm-title"),filter(c),btn("+ Projet",()=>addEntry(win,"project",c.id))));
-          if(c.open||q){client.append(div("tm-row",btn("⚙ Client",()=>{state.editId=state.editId===c.id?"":c.id;render(win);}),btn("Mails et filtres",()=>{state.mailId=state.mailId===c.id?"":c.id;render(win);})),...(state.editId===c.id?[field("Client",input(c,"title")),field("Couleur",color(c)),notes(c)]:[]),...(state.mailId===c.id?[mailDetails(c)]:[]),...pp.map(projectCard));}
+          if(c.open||q){client.append(div("tm-row",btn("⚙ Client",()=>{state.editId=state.editId===c.id?"":c.id;render(win);}),btn("Mails et filtres",()=>{state.mailId=state.mailId===c.id?"":c.id;render(win);})),...(state.editId===c.id?[field("Client",input(c,"title")),field("Couleur",color(c)),notes(c),btn("Supprimer le client",()=>deleteEntry(win,c),"Supprimer le client et ses projets du module","tm-delete")]:[]),...(state.mailId===c.id?[mailDetails(c)]:[]),...pp.map(projectCard));}
           body.append(client);
         }
       }
@@ -1652,6 +1721,7 @@ return Store;
             } else task[pending.field] = pending.value;
           }
           tasks = Store.filterRecords(records);
+          for (const [id,key] of missingCalendarEvents) if (!records.some(r=>r.id===id&&identityKey(r)===key)) missingCalendarEvents.delete(id);
           for (const id of colorCache.keys()) if (!tasks.some(t => t.id === id && t.colorMails)) colorCache.delete(id);
           settings = JSON.parse(JSON.stringify(newSettings));
           if (!timer) {

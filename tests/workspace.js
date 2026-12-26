@@ -11,3 +11,15 @@ assert.equal(S.workspaceApply(w,{type:'delete',id:'p'},s).length,w.length);
 const backup=JSON.parse(S.backupText(tasks,s,w));assert.deepEqual(backup.tasks[0].mails,tasks[0].mails);assert.equal(backup.workspace.length,4);assert.equal(backup.workspace[0].open,false);
 assert.equal(S.migrate(tasks,s)[0].parentId,'p');assert.equal(S.scope('person'),'person');assert.equal(S.scope('thread'),'thread');assert.equal(S.scope('both'),'both');
 console.log('HIERARCHIE, DEDOUBLONNAGE, FILTRES, ARCHIVES, SAUVEGARDE OK');
+
+// Suppression ciblée : le client et les autres projets restent, la tâche devient indépendante.
+w=S.workspaceApply(w,{type:'update',id:'e',calendarId:'g',eventId:'evt'},s);
+const removed=S.removeWorkspace(tasks,w,'p');assert.deepEqual(removed.workspace.map(t=>t.id).sort(),['c','p2']);assert.equal(removed.tasks[0].parentId,'');assert.deepEqual(removed.tasks[0].mails,tasks[0].mails);assert.equal(tasks[0].parentId,'p');
+const clientRemoved=S.removeWorkspace(tasks,w,'c');assert.equal(clientRemoved.workspace.length,0);assert.equal(clientRemoved.tasks[0].parentId,'');
+assert.deepEqual(S.removeWorkspace(tasks,w,'missing'),{tasks,workspace:w});
+// Un retour retardé après suppression du lien ne peut pas restaurer l'ancien ID ni ses dates.
+const old={calendarId:'g',eventId:'evt',calendarRevision:0};
+w=S.workspaceApply(w,{type:'update',id:'e',expectedCalendar:old,eventId:'',calendarRevision:1},s);
+w=S.workspaceApply(w,{type:'update',id:'e',expectedCalendar:old,eventId:'evt',start:'2025-01-01'},s);
+assert.equal(w.find(t=>t.id==='e').eventId,'');assert.equal(w.find(t=>t.id==='e').calendarRevision,1);assert.notEqual(w.find(t=>t.id==='e').start,'2025-01-01');
+console.log('SUPPRESSION CLIENT/PROJET, TACHES CONSERVEES, LIAISONS PROTEGEES OK');
