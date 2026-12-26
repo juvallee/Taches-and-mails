@@ -29,7 +29,7 @@ jobs:
         shell: bash
         run: |
           python3 - <<'PY'
-          import io, json, os, re, subprocess, tempfile, zipfile
+          import base64, io, json, os, re, subprocess, tempfile, zipfile
           from pathlib import Path
 
           repo = os.environ["GITHUB_REPOSITORY"]
@@ -48,7 +48,10 @@ jobs:
               return r.stdout
 
           def file_at(path, sha):
-              return api(f"contents/{path}?ref={sha}", "-H", "Accept: application/vnd.github.raw+json")
+              blob = json.loads(api(f"contents/{path}?ref={sha}"))
+              if blob.get("encoding") != "base64":
+                  raise RuntimeError(f"Encodage inattendu : {path}")
+              return base64.b64decode(blob["content"])
 
           def notes_for(version, changelog):
               heading = re.compile(r"^## " + re.escape(version) + r"\b.*$", re.M)
@@ -77,6 +80,9 @@ jobs:
               # Les noms de tags sont propres au fork ; aucune release publiée n'est modifiée.
               existing = api(f"releases/tags/{tag}", missing=True)
               if existing is not None:
+                  release = json.loads(existing)
+                  if release.get("draft") or not any(a["name"] == f"taches-mails-{v}.xpi" and a.get("state") == "uploaded" for a in release.get("assets", [])):
+                      raise RuntimeError(f"{tag} : release incomplète, vérification manuelle nécessaire.")
                   print(f"{tag} : release existante, conservée.")
                   continue
               notes = notes_for(v, changelog)
