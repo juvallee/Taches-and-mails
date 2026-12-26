@@ -1,0 +1,110 @@
+name: Publier les versions du fork Julien
+
+on:
+  push:
+    branches:
+      - julien/filtres-couleurs
+    paths:
+      - manifest.json
+      - 'taches-mails-*.xpi'
+      - CHANGELOG.md
+      - .github/workflows/publish-release.yml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: julien-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'juvallee/Taches-and-mails'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Publier les XPI et notes de version
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import io, json, os, re, subprocess, tempfile, zipfile
+          from pathlib import Path
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          head = os.environ["GITHUB_SHA"]
+          if repo != "juvallee/Taches-and-mails" or os.environ["GITHUB_REF"] != "refs/heads/julien/filtres-couleurs":
+              raise SystemExit("Dépôt ou branche inattendus.")
+
+          def api(path, *args, missing=False):
+              cmd = ["gh", "api", f"repos/{repo}/{path}", *args]
+              r = subprocess.run(cmd, capture_output=True)
+              if r.returncode:
+                  err = r.stderr.decode(errors="replace")
+                  if missing and "HTTP 404" in err:
+                      return None
+                  raise RuntimeError(err.strip() or "Erreur GitHub API")
+              return r.stdout
+
+          def file_at(path, sha):
+              return api(f"contents/{path}?ref={sha}", "-H", "Accept: application/vnd.github.raw+json")
+
+          def notes_for(version, changelog):
+              heading = re.compile(r"^## " + re.escape(version) + r"\b.*$", re.M)
+              match = heading.search(changelog)
+              if not match:
+                  raise RuntimeError(f"Version {version} absente de CHANGELOG.md")
+              rest = changelog[match.end():]
+              return re.split(r"^## ", rest, maxsplit=1, flags=re.M)[0].strip()
+
+          changelog = file_at("CHANGELOG.md", head).decode()
+          version = json.loads(file_at("manifest.json", head))["version"]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+              raise SystemExit("Version du manifeste invalide.")
+
+          # Historique déjà publié sur la branche avant l'automatisation.
+          versions = [
+              ("1.5.7", "b5344ade9d3592d7435efa16ee9126fc94f3bc3e"),
+              ("2.0.0", "fb11ea4db791b3801e64eca918e5b10a40afb5c7"),
+              ("2.0.1", "976e82e2bc9165ac210f088dc3264378b653a20d"),
+          ]
+          if version not in {v for v, _ in versions}:
+              versions.append((version, head))
+
+          for v, commit in versions:
+              tag = f"julien-v{v}"
+              # Les noms de tags sont propres au fork ; aucune release publiée n'est modifiée.
+              existing = api(f"releases/tags/{tag}", missing=True)
+              if existing is not None:
+                  print(f"{tag} : release existante, conservée.")
+                  continue
+              notes = notes_for(v, changelog)
+              asset_name = f"taches-mails-{v}.xpi"
+              xpi = file_at(asset_name, commit)
+              with zipfile.ZipFile(io.BytesIO(xpi)) as archive:
+                  if archive.testzip() is not None:
+                      raise RuntimeError(f"XPI corrompu : {asset_name}")
+                  if json.loads(archive.read("manifest.json"))["version"] != v:
+                      raise RuntimeError(f"Version du XPI incorrecte : {asset_name}")
+
+              ref = api(f"git/ref/tags/{tag}", missing=True)
+              if ref is None:
+                  api("git/refs", "-X", "POST", "-f", f"ref=refs/tags/{tag}", "-f", f"sha={commit}")
+              else:
+                  obj = json.loads(ref)["object"]
+                  if obj.get("type") != "commit" or obj.get("sha") != commit:
+                      raise RuntimeError(f"Tag {tag} déjà présent sur un autre commit, arrêt sans le déplacer.")
+
+              with tempfile.TemporaryDirectory() as tmp:
+                  asset = Path(tmp, asset_name)
+                  asset.write_bytes(xpi)
+                  note_file = Path(tmp, "notes.md")
+                  note_file.write_text(notes, encoding="utf-8")
+                  subprocess.run([
+                      "gh", "release", "create", tag, str(asset),
+                      "--repo", repo, "--verify-tag", "--title", f"V{v} - fork Julien",
+                      "--notes-file", str(note_file), "--prerelease",
+                  ], check=True)
+              print(f"{tag} : release publiée.")
+          PY
