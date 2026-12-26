@@ -32,7 +32,8 @@ var Store = {
   },
 
   scope(value) {
-    return ["linked", "thread", "person"].includes(value) ? value : "linked";
+    // Les deux élargissements peuvent être activés indépendamment.
+    return ["person", "thread", "both"].includes(value) ? value : "linked";
   },
 
   color(value) {
@@ -44,6 +45,13 @@ var Store = {
     const external = addresses => addresses.map(a => a.trim().toLowerCase()).filter(a => a && !own.has(a));
     const senders = external(from);
     return [...new Set(senders.length ? senders : external(to))];
+  },
+
+  BACKUP: { folder: "", keep: 30, id: "", last: "", file: "", hash: "", error: "" },
+
+  // Contenu d'une sauvegarde : le même format que l'export, sans l'état plié ou déplié des fiches.
+  backupText(tasks, settings, workspace = []) {
+    return JSON.stringify({ tasks: tasks.map(t => ({ ...t, open: false })), settings, workspace: workspace.map(t => ({ ...t, open: false })) }, null, 2);
   },
 
   isClosed(task, s) {
@@ -110,7 +118,8 @@ var Store = {
     };
     if (a.type === "add") {
       const title = (a.title || a.mails?.[0]?.subject || "").trim() || "Nouvelle tâche";
-      const t = { id: `${now}-${Math.random().toString(36).slice(2, 7)}`, title, desc: "",
+      const t = { id: a.id || `${now}-${Math.random().toString(36).slice(2, 7)}`, title, desc: "",
+        ...(a.parentId ? { parentId: a.parentId } : {}),
         priority: s.prioDefault, state: s.defaultState, due: "", folder: a.folder || "",
         scope: "linked", color: "#64748b", colorMails: false, open: false, mails: [], created: new Date(now).toLocaleDateString("sv-SE"), completed: "" };
       link(t, a.mails);
@@ -142,7 +151,7 @@ var Store = {
       return list.filter(t => t !== task);
     } else if (a.type === "update") {
       const wasClosed = this.isClosed(task, s);
-      for (const key of ["title", "desc", "priority", "state", "due", "open", "folder"]) {
+      for (const key of ["title", "desc", "priority", "state", "due", "open", "folder", "parentId"]) {
         if (key in a) {
           task[key] = a[key];
         }
@@ -170,6 +179,67 @@ var Store = {
       }
     }
     return list;
+  },
+
+  // Les objets de production restent séparés des tâches historiques, notamment pour le rapport.
+  kind(t) { return t.kind || "task"; },
+  workspace(raw, s) {
+    return (Array.isArray(raw) ? raw : []).filter(t => t && t.id && ["client", "project", "event"].includes(t.kind)).map(t => ({
+      title: "Sans titre", desc: "", folder: "", priority: s.prioDefault, state: s.defaultState,
+      parentId: "", open: false, mails: [], scope: "linked", color: "#64748b", colorMails: false,
+      includeChildren: true, archived: false, eventType: "meeting", eventStatus: "option", start: "", end: "", allDay: true,
+      location: "", calendarId: "", eventId: "", ...t,
+      mails: Array.isArray(t.mails) ? t.mails : [],
+    }));
+  },
+  workspaceApply(workspace, a, s, now = Date.now()) {
+    const list = this.workspace(structuredClone(workspace), s);
+    if (a.type === "workspaceAdd") {
+      const kind = a.kind;
+      if (!["client", "project", "event"].includes(kind)) return list;
+      const parent = list.find(t => t.id === a.parentId);
+      if ((kind === "project" && parent?.kind !== "client") || (kind === "event" && parent?.kind !== "project")) return list;
+      const item = { id: a.id || `${kind}-${now}-${Math.random().toString(36).slice(2, 8)}`, kind,
+        title: String(a.title || "").trim() || (kind === "event" ? "Nouvel événement" : kind === "client" ? "Nouveau client" : "Nouveau projet"),
+        parentId: kind === "client" ? "" : parent.id, open: true, color: kind === "client" ? "#3b82f6" : kind === "project" ? "#22a06b" : "#d97706",
+        start: a.start || "", end: a.end || "", mails: a.mails || [] };
+      return this.workspace([...list, item], s);
+    }
+    const item = list.find(t => t.id === a.id);
+    if (!item) return list;
+    if (a.type === "update") {
+      for (const k of ["title","desc","open","includeChildren","archived","eventType","eventStatus","start","end","allDay","location","calendarId","eventId"]) {
+        if (k in a) item[k] = a[k];
+      }
+      if ("parentId" in a) {
+        const parent = list.find(t => t.id === a.parentId);
+        if ((item.kind === "project" && parent?.kind === "client") || (item.kind === "event" && parent?.kind === "project")) item.parentId = parent.id;
+      }
+      if ("scope" in a) item.scope = this.scope(a.scope);
+      if ("color" in a) item.color = this.color(a.color);
+      if ("colorMails" in a) item.colorMails = a.colorMails === true;
+    } else if (a.type === "link") {
+      for (const m of a.mails || []) if (m.mid && !item.mails.some(x => x.mid === m.mid)) item.mails.push(m);
+    } else if (a.type === "unlink") item.mails = item.mails.filter(m => m.mid !== a.mid);
+    // Pas de suppression en cascade : archiver est réversible. Suppression des objets vides seulement.
+    else if (a.type === "delete" && !item.mails.length && !item.eventId && !list.some(t => t.parentId === item.id)) return list.filter(t => t.id !== item.id);
+    return list;
+  },
+  collect(records, id, include = true) {
+    const visited = new Set(), mails = new Map();
+    const walk = key => {
+      if (visited.has(key)) return;
+      visited.add(key);
+      const item = records.find(t => t.id === key);
+      if (!item) return;
+      for (const m of item.mails || []) if (m.mid && !mails.has(m.mid)) mails.set(m.mid, m);
+      if (include) for (const child of records.filter(t => t.parentId === key)) walk(child.id);
+    };
+    walk(id);
+    return [...mails.values()];
+  },
+  filterRecords(records) {
+    return records.map(t => ({ ...t, directMails: t.mails, mails: this.collect(records, t.id, this.kind(t) !== "task" && t.includeChildren !== false) }));
   },
 
   folderName(uri) {

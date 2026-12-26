@@ -1,5 +1,5 @@
 "use strict";
-/* globals ExtensionCommon, ChromeUtils, Services, Cc, Ci */
+/* globals ExtensionCommon, ExtensionUtils, ChromeUtils, Services, Cc, Ci, IOUtils, PathUtils */
 
 var taskPane = class extends ExtensionCommon.ExtensionAPI {
   getAPI(context) {
@@ -9,6 +9,7 @@ var taskPane = class extends ExtensionCommon.ExtensionAPI {
     // Fenêtres about:3pane équipées, avec leur état : { filter, conversation, pressed, pending, listeners }.
     const panes = new Map();
     let tasks = [];
+    let records = [];
     let settings = null;
     let search = "";
     // <store>
@@ -47,7 +48,8 @@ var Store = {
   },
 
   scope(value) {
-    return ["linked", "thread", "person"].includes(value) ? value : "linked";
+    // Les deux élargissements peuvent être activés indépendamment.
+    return ["person", "thread", "both"].includes(value) ? value : "linked";
   },
 
   color(value) {
@@ -59,6 +61,13 @@ var Store = {
     const external = addresses => addresses.map(a => a.trim().toLowerCase()).filter(a => a && !own.has(a));
     const senders = external(from);
     return [...new Set(senders.length ? senders : external(to))];
+  },
+
+  BACKUP: { folder: "", keep: 30, id: "", last: "", file: "", hash: "", error: "" },
+
+  // Contenu d'une sauvegarde : le même format que l'export, sans l'état plié ou déplié des fiches.
+  backupText(tasks, settings, workspace = []) {
+    return JSON.stringify({ tasks: tasks.map(t => ({ ...t, open: false })), settings, workspace: workspace.map(t => ({ ...t, open: false })) }, null, 2);
   },
 
   isClosed(task, s) {
@@ -125,7 +134,8 @@ var Store = {
     };
     if (a.type === "add") {
       const title = (a.title || a.mails?.[0]?.subject || "").trim() || "Nouvelle tâche";
-      const t = { id: `${now}-${Math.random().toString(36).slice(2, 7)}`, title, desc: "",
+      const t = { id: a.id || `${now}-${Math.random().toString(36).slice(2, 7)}`, title, desc: "",
+        ...(a.parentId ? { parentId: a.parentId } : {}),
         priority: s.prioDefault, state: s.defaultState, due: "", folder: a.folder || "",
         scope: "linked", color: "#64748b", colorMails: false, open: false, mails: [], created: new Date(now).toLocaleDateString("sv-SE"), completed: "" };
       link(t, a.mails);
@@ -157,7 +167,7 @@ var Store = {
       return list.filter(t => t !== task);
     } else if (a.type === "update") {
       const wasClosed = this.isClosed(task, s);
-      for (const key of ["title", "desc", "priority", "state", "due", "open", "folder"]) {
+      for (const key of ["title", "desc", "priority", "state", "due", "open", "folder", "parentId"]) {
         if (key in a) {
           task[key] = a[key];
         }
@@ -185,6 +195,67 @@ var Store = {
       }
     }
     return list;
+  },
+
+  // Les objets de production restent séparés des tâches historiques, notamment pour le rapport.
+  kind(t) { return t.kind || "task"; },
+  workspace(raw, s) {
+    return (Array.isArray(raw) ? raw : []).filter(t => t && t.id && ["client", "project", "event"].includes(t.kind)).map(t => ({
+      title: "Sans titre", desc: "", folder: "", priority: s.prioDefault, state: s.defaultState,
+      parentId: "", open: false, mails: [], scope: "linked", color: "#64748b", colorMails: false,
+      includeChildren: true, archived: false, eventType: "meeting", eventStatus: "option", start: "", end: "", allDay: true,
+      location: "", calendarId: "", eventId: "", ...t,
+      mails: Array.isArray(t.mails) ? t.mails : [],
+    }));
+  },
+  workspaceApply(workspace, a, s, now = Date.now()) {
+    const list = this.workspace(structuredClone(workspace), s);
+    if (a.type === "workspaceAdd") {
+      const kind = a.kind;
+      if (!["client", "project", "event"].includes(kind)) return list;
+      const parent = list.find(t => t.id === a.parentId);
+      if ((kind === "project" && parent?.kind !== "client") || (kind === "event" && parent?.kind !== "project")) return list;
+      const item = { id: a.id || `${kind}-${now}-${Math.random().toString(36).slice(2, 8)}`, kind,
+        title: String(a.title || "").trim() || (kind === "event" ? "Nouvel événement" : kind === "client" ? "Nouveau client" : "Nouveau projet"),
+        parentId: kind === "client" ? "" : parent.id, open: true, color: kind === "client" ? "#3b82f6" : kind === "project" ? "#22a06b" : "#d97706",
+        start: a.start || "", end: a.end || "", mails: a.mails || [] };
+      return this.workspace([...list, item], s);
+    }
+    const item = list.find(t => t.id === a.id);
+    if (!item) return list;
+    if (a.type === "update") {
+      for (const k of ["title","desc","open","includeChildren","archived","eventType","eventStatus","start","end","allDay","location","calendarId","eventId"]) {
+        if (k in a) item[k] = a[k];
+      }
+      if ("parentId" in a) {
+        const parent = list.find(t => t.id === a.parentId);
+        if ((item.kind === "project" && parent?.kind === "client") || (item.kind === "event" && parent?.kind === "project")) item.parentId = parent.id;
+      }
+      if ("scope" in a) item.scope = this.scope(a.scope);
+      if ("color" in a) item.color = this.color(a.color);
+      if ("colorMails" in a) item.colorMails = a.colorMails === true;
+    } else if (a.type === "link") {
+      for (const m of a.mails || []) if (m.mid && !item.mails.some(x => x.mid === m.mid)) item.mails.push(m);
+    } else if (a.type === "unlink") item.mails = item.mails.filter(m => m.mid !== a.mid);
+    // Pas de suppression en cascade : archiver est réversible. Suppression des objets vides seulement.
+    else if (a.type === "delete" && !item.mails.length && !item.eventId && !list.some(t => t.parentId === item.id)) return list.filter(t => t.id !== item.id);
+    return list;
+  },
+  collect(records, id, include = true) {
+    const visited = new Set(), mails = new Map();
+    const walk = key => {
+      if (visited.has(key)) return;
+      visited.add(key);
+      const item = records.find(t => t.id === key);
+      if (!item) return;
+      for (const m of item.mails || []) if (m.mid && !mails.has(m.mid)) mails.set(m.mid, m);
+      if (include) for (const child of records.filter(t => t.parentId === key)) walk(child.id);
+    };
+    walk(id);
+    return [...mails.values()];
+  },
+  filterRecords(records) {
+    return records.map(t => ({ ...t, directMails: t.mails, mails: this.collect(records, t.id, this.kind(t) !== "task" && t.includeChildren !== false) }));
   },
 
   folderName(uri) {
@@ -310,7 +381,7 @@ return Store;
     })();
     // </store>
     // <css>
-    const CSS = "/* Le panneau conserve le thème et le redimensionnement de Thunderbird. */\n#folderPane > #folderTree { flex: 1 1 0; min-height: 0; }\n#tm-split { flex: 0 0 7px; touch-action: none; cursor: ns-resize; border-top: 1px solid color-mix(in srgb, currentColor 20%, transparent); }\n#tm-panel { --tm-border: color-mix(in srgb, currentColor 15%, transparent); --tm-soft: color-mix(in srgb, currentColor 5%, transparent); flex: 0 1 auto; display: flex; flex-direction: column; min-height: 80px; overflow: hidden; font-size: .95em; gap: 5px; padding: 0 5px 5px; }\n#tm-panel .tm-head { display: flex; gap: 5px; align-items: center; padding: 0 2px; flex: none; }\n#tm-panel .tm-head input[type=text] { flex: 1; min-width: 0; }\n#tm-panel input:not([type=checkbox]), #tm-panel textarea { min-width: 0; border: 1px solid var(--tm-border); border-radius: 6px; background: var(--tm-soft); color: inherit; padding: 5px; font: inherit; box-sizing: border-box; }\n#tm-panel .tm-search { flex: none; margin: 0 2px; }\n#tm-panel .tm-list { flex: 1 1 0; min-height: 0; overflow: auto; padding: 0 1px 5px; }\n#tm-panel .tm-task { border: 1px solid var(--tm-border); border-inline-start: 4px solid var(--tm-task-color, #64748b); border-radius: 7px; padding: 3px 4px; margin: 0 0 5px; background: var(--tm-soft); }\n#tm-panel .tm-task.open { padding-bottom: 7px; }\n#tm-panel .tm-task.tm-active { border-color: var(--tm-task-color, #64748b); background: color-mix(in srgb, var(--tm-task-color) 10%, transparent); }\n#tm-panel .tm-row { display: flex; align-items: center; gap: 5px; min-width: 0; }\n#tm-panel .tm-line { cursor: pointer; min-height: 29px; flex-wrap: wrap; }\n#tm-panel .tm-line:hover { background: color-mix(in srgb, currentColor 5%, transparent); border-radius: 4px; }\n#tm-panel .tm-title { flex: 1; min-width: 4em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }\n#tm-panel .done .tm-title { text-decoration: line-through; opacity: .6; }\n#tm-panel .tm-btn { background: transparent; border: 1px solid transparent; border-radius: 5px; color: inherit; cursor: pointer; padding: 4px 5px; min-width: 0; margin: 0; font: inherit; }\n#tm-panel .tm-btn:hover { background: var(--tm-soft); border-color: var(--tm-border); }\n#tm-panel .tm-btn:focus-visible, #tm-panel .tm-swatch:focus-visible { outline: 2px solid #3b82f6; outline-offset: 1px; }\n#tm-panel .tm-filter { min-width: 2.4em; font-weight: 600; background: var(--tm-soft); border-color: var(--tm-border); }\n#tm-panel .tm-filter.on, #tm-panel .tm-banner { background: #2563a6; color: white; border-radius: 6px; }\n#tm-panel .tm-banner { flex: none; text-align: start; padding: 6px 8px; border: 0; margin: 0 2px; cursor: pointer; font: inherit; white-space: normal; }\n#tm-panel .tm-banner[hidden], #tm-panel .tm-wide[hidden] { display: none; }\n#tm-panel .tm-wide { flex: none; display: grid; gap: 3px; padding: 6px 7px; border: 1px solid var(--tm-border); border-radius: 6px; margin: 0 2px; background: var(--tm-soft); }\n#tm-panel .tm-check { display: flex; align-items: center; gap: 6px; font-size: .92em; cursor: pointer; padding: 2px 0; }\n#tm-panel .tm-check input { flex: none; margin: 0; accent-color: #2563a6; }\n#tm-panel .tm-palette { display: flex; flex-wrap: wrap; gap: 5px; padding: 3px 0; }\n#tm-panel .tm-swatch { appearance: none !important; box-sizing: border-box !important; flex: 0 0 22px !important; width: 22px !important; min-width: 22px !important; max-width: 22px !important; height: 22px !important; min-height: 22px !important; max-height: 22px !important; display: inline-flex; align-items: center; justify-content: center; line-height: 1; border: 1px solid var(--tm-border); border-radius: 50%; color: white; font-weight: bold; cursor: pointer; margin: 0; padding: 0; }\n#tm-panel .tm-swatch[aria-pressed=true] { outline: 2px solid CanvasText; outline-offset: 2px; }\n#tm-panel .tm-badge { text-align: start; color: inherit; opacity: .8; font-size: .85em; font-weight: 500; white-space: nowrap; padding: 2px 0; }\n#tm-panel .tm-state { font-size: .85em; opacity: .9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 6em; }\n#tm-panel .tm-date { font-size: .8em; opacity: .85; }\n#tm-panel .soon { color: #d97706; font-weight: bold; }\n#tm-panel .late { color: #e0393e; font-weight: bold; }\n#tm-panel .tm-field { margin: 5px 0; }\n#tm-panel .tm-field > span:first-child { width: 5.7em; flex: none; opacity: .8; font-size: .9em; }\n#tm-panel .tm-field > :last-child { flex: 1; min-width: 0; }\n#tm-panel .tm-views menulist { flex: 1; min-width: 0; margin: 0; }\n#tm-panel .tm-field menulist { min-width: 0; margin: 0; font-size: .9em; }\n#tm-panel .tm-desc { width: 100%; resize: vertical; font-size: .9em; }\n#tm-panel .tm-folder { font-size: .85em; opacity: .8; margin: 5px 0; }\n#tm-panel .tm-mail { display: flex; align-items: center; gap: 4px; padding: 3px 5px; margin: 3px 0; border-radius: 4px; background: var(--tm-soft); cursor: pointer; }\n#tm-panel .tm-mail span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n#tm-panel .tm-mail:hover span { text-decoration: underline; }\n#tm-panel .tm-transfer { font-size: .9em; }\n#tm-panel .tm-delete { font-size: .85em; color: #d54848; }\n#tm-panel .tm-drop { outline: 2px dashed #3b82f6; outline-offset: -2px; }\n#tm-panel .tm-empty { padding: 8px; opacity: .7; }\n/* Les lignes recyclées par Thunderbird sont recolorées selon leur index courant. */\n#threadTree [data-tm-colored] { box-shadow: inset 4px 0 var(--tm-mail-color); }\n#threadTree [data-tm-colored]:not(.selected):not([aria-selected=true]):not(:hover) { background-color: color-mix(in srgb, var(--tm-mail-color) 13%, transparent) !important; }\n#tm-panel .tm-heading { font-weight: 700; font-size: 1em; padding: 2px 3px; }\n/* Garder le titre et l'enveloppe alignés. Les options passent sous les\n   métadonnées si la largeur de la colonne des dossiers est insuffisante. */\n#tm-panel .tm-line { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 6px; padding: 2px; }\n#tm-panel .tm-line .tm-title { grid-column: 1; grid-row: 1; min-width: 0; }\n#tm-panel .tm-line .tm-filter { grid-column: 2; grid-row: 1; justify-self: end; }\n#tm-panel .tm-subline { grid-column: 1 / -1; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 3px 12px; min-width: 0; }\n#tm-panel .tm-meta, #tm-panel .tm-card-options { display: flex; flex-wrap: wrap; align-items: center; min-width: 0; }\n#tm-panel .tm-meta { gap: 1px 9px; }\n#tm-panel .tm-meta .tm-state { max-width: 100%; }\n#tm-panel .tm-card-options { gap: 1px 13px; cursor: default; }\n#tm-panel .tm-card-options .tm-check { cursor: pointer; gap: 5px; font-size: .88em; min-width: 0; min-height: 20px; padding: 1px 0; overflow-wrap: anywhere; }\n#tm-panel .tm-card-options input { cursor: pointer; accent-color: var(--tm-task-color); }\n#tm-panel .tm-card-options input:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }\n/* Colonne étroite : aligner « Colorer » sur la priorité et conserver\n   les deux modes de recherche côte à côte quand ils tiennent. */\n#tm-panel .tm-line { container: tm-line / inline-size; }\n@container tm-line (max-width: 22.5em) {\n  #tm-panel .tm-card-options { display: contents; }\n  #tm-panel .tm-meta { order: -2; flex: 1 1 calc(100% - 6em); }\n  #tm-panel .tm-card-options .tm-check:last-child { order: -1; }\n  #tm-panel .tm-subline { column-gap: 8px; }\n}\n@container tm-line (max-width: 15.7em) {\n  #tm-panel .tm-card-options .tm-check:not(:last-child) { flex-basis: 100%; }\n}\n#threadTree [data-tm-colored] > td:first-child { box-shadow: inset 3px 0 var(--tm-mail-color); }\n\n#tm-panel .tm-check[hidden] { display: none !important; }\n\n#tm-panel .tm-mail.tm-mail-painted { border-inline-start: 3px solid var(--tm-task-color); background: color-mix(in srgb, var(--tm-task-color) 13%, transparent); }\n\n#tm-panel .tm-scope-error { color: #e87979; font-size: .85em; white-space: normal; overflow-wrap: anywhere; }\n#tm-panel .tm-scope-error[hidden] { display: none; }\n";
+    const CSS = "/* Le panneau conserve le thème et le redimensionnement de Thunderbird. */\n#folderPane > #folderTree { flex: 1 1 0; min-height: 0; }\n#tm-split { flex: 0 0 7px; touch-action: none; cursor: ns-resize; border-top: 1px solid color-mix(in srgb, currentColor 20%, transparent); }\n#tm-panel { --tm-border: color-mix(in srgb, currentColor 15%, transparent); --tm-soft: color-mix(in srgb, currentColor 5%, transparent); flex: 0 1 auto; display: flex; flex-direction: column; min-height: 80px; overflow: hidden; font-size: .95em; gap: 5px; padding: 0 5px 5px; }\n#tm-panel .tm-head { display: flex; gap: 5px; align-items: center; padding: 0 2px; flex: none; }\n#tm-panel .tm-head input[type=text] { flex: 1; min-width: 0; }\n#tm-panel input:not([type=checkbox]), #tm-panel textarea { min-width: 0; border: 1px solid var(--tm-border); border-radius: 6px; background: var(--tm-soft); color: inherit; padding: 5px; font: inherit; box-sizing: border-box; }\n#tm-panel .tm-search { flex: none; margin: 0 2px; }\n#tm-panel .tm-list { flex: 1 1 0; min-height: 0; overflow: auto; padding: 0 1px 5px; }\n#tm-panel .tm-task { border: 1px solid transparent; border-inline-start: 4px solid var(--tm-task-color, #64748b); border-radius: 4px; padding: 0 3px; margin: 0 0 2px; }\n#tm-panel .tm-task.open { border-color: var(--tm-border); border-inline-start-color: var(--tm-task-color, #64748b); padding-bottom: 7px; margin: 4px 0; background: var(--tm-soft); }\n#tm-panel .tm-task.tm-active { background: color-mix(in srgb, var(--tm-task-color) 18%, transparent); }\n#tm-panel .tm-row { display: flex; align-items: center; gap: 5px; min-width: 0; }\n/* Une seule ligne par tâche repliée : mails, priorité, état, titre, échéance. */\n#tm-panel .tm-line { cursor: pointer; min-height: 25px; }\n#tm-panel .tm-line:hover { background: color-mix(in srgb, currentColor 10%, transparent); border-radius: 4px; }\n#tm-panel .tm-title { flex: 1; min-width: 3em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }\n#tm-panel .done .tm-title { text-decoration: line-through; opacity: .6; }\n#tm-panel .tm-btn { background: transparent; border: 1px solid transparent; border-radius: 5px; color: inherit; cursor: pointer; padding: 4px 5px; min-width: 0; margin: 0; font: inherit; }\n#tm-panel .tm-btn:hover { background: var(--tm-soft); border-color: var(--tm-border); }\n#tm-panel .tm-btn:focus-visible, #tm-panel .tm-swatch:focus-visible { outline: 2px solid #3b82f6; outline-offset: 1px; }\n#tm-panel .tm-filter { flex: none; min-width: 2.7em; padding: 1px 3px; text-align: center; }\n#tm-panel .tm-filter.on, #tm-panel .tm-banner { background: #2563a6; color: white; border-radius: 6px; }\n#tm-panel .tm-banner { flex: none; text-align: start; padding: 6px 8px; border: 0; margin: 0 2px; cursor: pointer; font: inherit; white-space: normal; }\n#tm-panel .tm-banner[hidden], #tm-panel .tm-warning[hidden], #tm-panel .tm-wide[hidden] { display: none; }\n#tm-panel .tm-warning { flex: none; margin: 0 2px; text-align: start; color: #e0393e; font-weight: bold; }\n#tm-panel .tm-wide { flex: none; display: flex; flex-wrap: wrap; gap: 1px 14px; padding: 3px 7px; border: 1px solid var(--tm-border); border-radius: 6px; margin: 0 2px; background: var(--tm-soft); }\n#tm-panel .tm-card-options { display: flex; flex-wrap: wrap; gap: 1px 14px; }\n#tm-panel .tm-card-options input { accent-color: var(--tm-task-color); }\n#tm-panel .tm-check { display: flex; align-items: center; gap: 6px; font-size: .92em; cursor: pointer; padding: 2px 0; }\n#tm-panel .tm-check input { flex: none; margin: 0; accent-color: #2563a6; }\n#tm-panel .tm-palette { display: flex; flex-wrap: wrap; gap: 5px; padding: 3px 0; }\n#tm-panel .tm-swatch { appearance: none !important; box-sizing: border-box !important; flex: 0 0 22px !important; width: 22px !important; min-width: 22px !important; max-width: 22px !important; height: 22px !important; min-height: 22px !important; max-height: 22px !important; display: inline-flex; align-items: center; justify-content: center; line-height: 1; border: 1px solid var(--tm-border); border-radius: 50%; color: white; font-weight: bold; cursor: pointer; margin: 0; padding: 0; }\n#tm-panel .tm-swatch[aria-pressed=true] { outline: 2px solid CanvasText; outline-offset: 2px; }\n#tm-panel .tm-badge { flex: none; min-width: 1.7em; text-align: center; color: white; font-weight: bold; border-radius: 3px; }\n#tm-panel .tm-state { flex: none; width: 4em; font-size: .88em; opacity: .85; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }\n#tm-panel .tm-date { flex: none; font-size: .88em; opacity: .85; }\n#tm-panel .soon, #tm-panel .late { opacity: 1; }\n#tm-panel .soon { color: #d97706; font-weight: bold; }\n#tm-panel .late { color: #e0393e; font-weight: bold; }\n#tm-panel .tm-field { margin: 5px 0; }\n#tm-panel .tm-field > span:first-child { width: 5.7em; flex: none; opacity: .8; font-size: .9em; }\n#tm-panel .tm-field > :last-child { flex: 1; min-width: 0; }\n#tm-panel .tm-views menulist { flex: 1; min-width: 0; margin: 0; }\n#tm-panel .tm-field menulist { min-width: 0; margin: 0; font-size: .9em; }\n#tm-panel .tm-desc { width: 100%; resize: vertical; font-size: .9em; }\n#tm-panel .tm-folder { font-size: .85em; opacity: .8; margin: 5px 0; }\n#tm-panel .tm-mail { display: flex; align-items: center; gap: 4px; padding: 3px 5px; margin: 3px 0; border-radius: 4px; background: var(--tm-soft); cursor: pointer; }\n#tm-panel .tm-mail span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n#tm-panel .tm-mail:hover span { text-decoration: underline; }\n#tm-panel .tm-transfer { font-size: .9em; }\n#tm-panel .tm-delete { font-size: .85em; color: #d54848; }\n#tm-panel .tm-drop { outline: 2px dashed #3b82f6; outline-offset: -2px; }\n#tm-panel .tm-empty { padding: 8px; opacity: .7; }\n/* Les lignes recyclées par Thunderbird sont recolorées selon leur index courant. */\n#threadTree [data-tm-colored] { box-shadow: inset 4px 0 var(--tm-mail-color); }\n#threadTree [data-tm-colored]:not(.selected):not([aria-selected=true]):not(:hover) { background-color: color-mix(in srgb, var(--tm-mail-color) 13%, transparent) !important; }\n#tm-panel .tm-heading { font-weight: 700; font-size: 1em; padding: 2px 3px; }\n#threadTree [data-tm-colored] > td:first-child { box-shadow: inset 3px 0 var(--tm-mail-color); }\n#tm-panel .tm-check[hidden] { display: none !important; }\n#tm-panel .tm-mail.tm-mail-painted { border-inline-start: 3px solid var(--tm-task-color); background: color-mix(in srgb, var(--tm-task-color) 13%, transparent); }\n#tm-panel .tm-scope-error { flex-basis: 100%; color: #e87979; font-size: .85em; white-space: normal; overflow-wrap: anywhere; }\n#tm-panel .tm-scope-error[hidden] { display: none; }\n/* V2 — panneau compact, couleurs adaptées au thème Thunderbird. */\n#tm-panel { gap: 7px; padding: 3px 7px 7px; }\n#tm-panel [hidden] { display: none !important; }\n#tm-panel .tm-heading { font-size: 1.15em; font-weight: 700; }\n#tm-panel .tm-tabs { display:flex; flex:none; gap:4px; }\n#tm-panel .tm-tab { flex:1; min-width:0; border:0; border-radius:6px; background:var(--tm-soft); color:inherit; font:inherit; padding:7px 2px; cursor:pointer; }\n#tm-panel .tm-tab[aria-pressed=true], #tm-panel .tm-primary { background:#255e9b; color:white; border-radius:6px; }\n#tm-panel .tm-primary { width:100%; margin-top:4px; padding:7px; }\n#tm-panel .tm-badge { color:inherit; background:var(--tm-soft); font-weight:normal; }\n#tm-panel .tm-workspace { display:flex; flex-direction:column; gap:7px; }\n#tm-panel .tm-work-card { display:flex; flex-direction:column; gap:6px; padding:8px; border:1px solid var(--tm-border); border-inline-start:3px solid var(--tm-task-color); border-radius:8px; background:var(--tm-soft); min-width:0; }\n#tm-panel .tm-work-card.tm-active { border-color:var(--tm-task-color); }\n#tm-panel .tm-work-card .tm-work-card { padding:7px 5px; }\n#tm-panel .tm-work-card .tm-title { text-align:start; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; padding:2px; }\n#tm-panel .tm-muted { opacity:.75; font-size:.86em; overflow-wrap:anywhere; }\n#tm-panel .tm-counts { display:flex; flex-wrap:wrap; gap:8px; font-size:.88em; opacity:.85; }\n#tm-panel .tm-status { font-size:.83em; background:color-mix(in srgb,#22a06b 18%,transparent); border-radius:8px; padding:3px 5px; white-space:nowrap; }\n#tm-panel .tm-section { display:flex; align-items:center; gap:4px; font-weight:600; border-top:1px solid var(--tm-border); padding-top:5px; flex-wrap:wrap; }\n#tm-panel .tm-section > span:first-child { flex:1; }\n#tm-panel .tm-section .tm-btn { font-weight:normal; }\n#tm-panel .tm-vfield { display:flex; flex-wrap:wrap; align-items:center; gap:4px; }\n#tm-panel .tm-vfield > span { flex:0 0 4.8em; }\n#tm-panel .tm-vfield > input, #tm-panel .tm-vfield > menulist { flex:1; min-width:0; }\n#tm-panel .tm-vfield > input[type=color] { flex:0 0 46px; height:26px; padding:1px; }\n#tm-panel .tm-work-card textarea { resize:vertical; width:100%; }\n#tm-panel .tm-work-mails { display:flex; flex-direction:column; border-radius:5px; padding:4px; background:var(--tm-soft); gap:3px; }\n#tm-panel .tm-work-mails .tm-card-options { display:flex; flex-direction:column; gap:0; }\n#tm-panel .tm-work-mails > .tm-btn { align-self:start; }\n#tm-panel .tm-task-row, #tm-panel .tm-event-line { display:flex; align-items:center; gap:4px; min-width:0; }\n#tm-panel .tm-task-row.done .tm-title { text-decoration:line-through; opacity:.65; }\n#tm-panel .tm-event-date { font-size:.85em; font-weight:600; padding:4px; border-radius:4px; background:var(--tm-soft); flex:none; }\n#tm-panel .tm-event-icon { font-size:1.15em; flex:none; }\n#tm-panel .tm-event-main { display:flex; flex-direction:column; flex:1; min-width:0; }\n#tm-panel .tm-event-main .tm-btn { text-align:start; }\n";
     // </css>
     const COLUMN = "tachesMails";
     const termId = `tachesmails#link-${Date.now()}`;
@@ -372,9 +443,6 @@ return Store;
         mfn.msgsMoveCopyCompleted | mfn.folderRenamed | mfn.folderMoveCopyCompleted);
     }
 
-    // Identifiants des mails auxquels celui-ci répond (en-tête « References »).
-    const references = hdr => Array.from({ length: hdr.numReferences }, (_, i) => hdr.getStringReference(i));
-
     // Dossiers où chercher : le dossier affiché d'abord, les archives (doublons possibles) en dernier.
     function searchedFolders(current) {
       const { Trash, Junk, Drafts, Templates, Queue, Virtual, Archive } = Ci.nsMsgFolderFlags;
@@ -400,12 +468,20 @@ return Store;
       return new Set([...MailServices.accounts.allIdentities].map(i => i.email?.trim().toLowerCase()).filter(Boolean));
     }
 
-    // Tous les mails des conversations d'une tâche, y compris dans les autres dossiers.
+    // Tous les échanges avec les correspondants d'une tâche, y compris dans les autres dossiers.
     async function findConversations(win, task, current, view) {
       const ids = new Set(task.mails.map(m => m.mid));
-      const mode = Store.scope(task.scope);
-      const own = mode === "person" ? ownAddresses() : new Set();
+      const own = ownAddresses();
       const contacts = new Set();
+      const threadIds = new Set(ids);
+      const mode = Store.scope(task.scope);
+      const withPeople = mode === "person" || mode === "both";
+      const withThread = mode === "thread" || mode === "both";
+      const refs = hdr => {
+        const out = [];
+        try { for (let i = 0; i < hdr.numReferences; i++) out.push(hdr.getStringReference(i)); } catch {}
+        return out.filter(Boolean);
+      };
       const folders = searchedFolders(current);
       const open = folder => {
         try {
@@ -416,7 +492,7 @@ return Store;
       };
       const wasOpen = new Set(folders.filter(f => f.databaseOpen));
       const pause = () => new Promise(resolve => win.setTimeout(resolve, 0));
-      // 1. Compléter les identifiants à partir des mails liés, où qu'ils soient rangés.
+      // 1. Relever les correspondants des mails liés, où qu'ils soient rangés.
       const missing = new Set(ids);
       for (const folder of folders) {
         if (!missing.size || view.stopped) {
@@ -427,25 +503,15 @@ return Store;
           const hdr = db.getMsgHdrForMessageID(mid);
           if (hdr) {
             missing.delete(mid);
-            if (mode === "person") {
-              Store.contacts(addresses(hdr.author), addresses(hdr.recipients), own).forEach(a => contacts.add(a));
-              continue;
-            }
-            references(hdr).forEach(r => ids.add(r));
-            // Thunderbird regroupe aussi des mails sans en-tête « References ».
-            const thread = db.getThreadContainingMsgHdr(hdr);
-            for (let i = 0; i < (thread?.numChildren || 0); i++) {
-              ids.add(thread.getChildHdrAt(i).messageId);
-            }
+            if (withPeople) Store.contacts(addresses(hdr.author), addresses(hdr.recipients), own).forEach(a => contacts.add(a));
+            if (withThread) refs(hdr).forEach(id => threadIds.add(id));
           }
         }
         await pause();
       }
-      if (mode === "person") {
-        // Les anciens liens conservent au moins l'expéditeur si le message a disparu.
-        for (const mail of task.mails.filter(m => missing.has(m.mid))) {
-          Store.contacts(addresses(mail.author), [], own).forEach(a => contacts.add(a));
-        }
+      // Les anciens liens conservent au moins l'expéditeur si le message a disparu.
+      for (const mail of task.mails.filter(m => missing.has(m.mid))) {
+        if (withPeople) Store.contacts(addresses(mail.author), [], own).forEach(a => contacts.add(a));
       }
       // 2. Parcourir les dossiers par petits lots, pour ne pas figer Thunderbird.
       const found = new Map();
@@ -458,9 +524,9 @@ return Store;
         let start = Date.now();
         for (const hdr of db.enumerateMessages()) {
           if (!found.has(hdr.messageId) && !(hdr.flags & Ci.nsMsgMessageFlags.IMAPDeleted) &&
-              (ids.has(hdr.messageId) || (mode === "person"
-                ? [...addresses(hdr.author), ...addresses(hdr.recipients)].some(a => contacts.has(a))
-                : references(hdr).some(r => ids.has(r))))) {
+              (ids.has(hdr.messageId) ||
+                (withPeople && [...addresses(hdr.author), ...addresses(hdr.recipients)].some(a => contacts.has(a))) ||
+                (withThread && (threadIds.has(hdr.messageId) || refs(hdr).some(id => threadIds.has(id)))))) {
             found.set(hdr.messageId, hdr);
             used = true;
           }
@@ -568,7 +634,7 @@ return Store;
           listener.onNewSearch();
           (this.found ? Promise.resolve(this.found) : findConversations(win, task, current, this))
             .catch(error => {
-              console.error("Tâches et mails : conversations", error);
+              console.error("Tâches et mails : correspondants", error);
               const state = panes.get(win);
               if (state?.conversation?.taskId === task.id && state.conversation.mode === Store.scope(task.scope)) {
                 state.error = `Recherche interrompue : ${error.message || error}`;
@@ -670,7 +736,7 @@ return Store;
       const { byDate } = Ci.nsMsgViewSortType;
       view.defaultSort = [[byDate, wrapper?.primarySortType === byDate
         ? wrapper.primarySortOrder : Ci.nsMsgViewSortOrder.descending]];
-      const title = `${mode === "person" ? "Correspondants" : "Conversations"} : ${task.title}`;
+      const title = `${mode === "linked" ? "Mails" : mode === "thread" ? "Conversations" : "Mails élargis"} : ${task.title}`;
       const layout = win.paneLayout;
       const saved = previous?.saved || {
         title: win.document.title,
@@ -829,6 +895,8 @@ return Store;
       }, 10000);
       pendingOptions.set(key, pending);
       task[field] = value;
+      const record = records.find(t => t.id === id);
+      if (record) record[field] = value;
       const active = panes.get(win)?.conversation;
       if (field === "colorMails" && value && active?.taskId === id && active.view.found) {
         cacheColors(id, active.key, active.view.found);
@@ -856,7 +924,7 @@ return Store;
       // Seul le filtre déjà actif doit remplacer la liste des messages.
       if (state.filter === id && task.mails.length) {
         state.error = "";
-        if (mode === "linked") {
+        if (mode === "linked" && Store.kind(task) === "task") {
           if (state.conversation) leaveConversations(win);
           else applyFilter(win);
         } else if (!showConversations(win, mode)) {
@@ -879,8 +947,8 @@ return Store;
       } else {
         const task = tasks.find(t => t.id === id);
         const mode = Store.scope(task?.scope);
-        if (task?.mails.length && mode !== "linked") {
-          if (!showConversations(win, mode)) applyFilter(win);
+        if (task?.mails.length && (mode !== "linked" || Store.kind(task) !== "task")) {
+          if (!showConversations(win, mode)) { if (state.conversation) leaveConversations(win); else applyFilter(win); }
         } else if (state.conversation) {
           leaveConversations(win);
         } else {
@@ -973,21 +1041,25 @@ return Store;
     function mailOptions(win, task = null) {
       const doc = win.document;
       const taskId = () => task ? task.id : panes.get(win)?.filter;
-      const check = (name, compact, full, onChange) => {
+      const check = (name, label, full, onChange) => {
         const input = make(doc, "input", { type: "checkbox", className: name,
           onchange: e => { e.stopPropagation(); onChange(e.target.checked); } });
         input.setAttribute("aria-label", full);
-        return make(doc, "label", { className: "tm-check", title: full }, input, task ? compact : full);
+        return make(doc, "label", { className: "tm-check", title: full }, input, label);
       };
       const options = make(doc, "div", {
         className: task ? "tm-card-options" : "tm-wide",
         onclick: e => e.stopPropagation(),
       },
-        check("tm-thread", "Conversations", "Élargir aux conversations",
-          checked => setScope(win, taskId(), checked ? "thread" : "linked")),
-        check("tm-person", "Correspondants", "Tous les mails des correspondants",
-          checked => setScope(win, taskId(), checked ? "person" : "linked")),
-        check("tm-paint", "Colorer", "Colorer les mails",
+        check("tm-thread", "Élargir aux conversations", "Inclure les réponses des conversations liées", checked => {
+          const person = ["person", "both"].includes(Store.scope(tasks.find(t => t.id === taskId())?.scope));
+          setScope(win, taskId(), checked ? (person ? "both" : "thread") : (person ? "person" : "linked"));
+        }),
+        check("tm-person", "Tous les correspondants", "Afficher tous les mails échangés avec les correspondants", checked => {
+          const thread = ["thread", "both"].includes(Store.scope(tasks.find(t => t.id === taskId())?.scope));
+          setScope(win, taskId(), checked ? (thread ? "both" : "person") : (thread ? "thread" : "linked"));
+        }),
+        check("tm-paint", "Colorer", "Colorer les mails de la tâche dans la liste",
           checked => updatePaint(win, taskId(), checked)));
       options.setAttribute("role", "group");
       options.setAttribute("aria-label", task ? "Mails de " + task.title : "Options du filtre actif");
@@ -997,9 +1069,198 @@ return Store;
     function syncOptions(group, task, state) {
       const active = task && state.filter === task.id && (task.mails.length || state.conversation);
       const scope = active ? state.conversation?.mode || "linked" : Store.scope(task?.scope);
-      group.querySelector(".tm-thread").checked = scope === "thread";
-      group.querySelector(".tm-person").checked = scope === "person";
+      group.querySelector(".tm-thread").checked = scope === "thread" || scope === "both";
+      group.querySelector(".tm-person").checked = scope === "person" || scope === "both";
       group.querySelector(".tm-paint").checked = task?.colorMails === true;
+    }
+
+    const eventTypes = [["meeting","Réunion"],["shoot","Tournage"],["location","Repérage"],["edit","Postproduction"],["delivery","Livraison"],["other","Autre"]];
+    const eventIcons = {meeting:"♟",shoot:"▣",location:"⌖",edit:"▤",delivery:"✓",other:"◷"};
+    const eventColors = {meeting:"#438fe2",shoot:"#d97706",location:"#16a085",edit:"#9258d7",delivery:"#22a06b",other:"#64748b"};
+    const projectLabel = p => `${records.find(r=>r.id===p.parentId)?.title || "Client"} · ${p.title}`;
+    function askName(win, title) {
+      const answer = {value:""};
+      return Services.prompt.prompt(win,"Tâches & Mails",title,answer,null,{value:false}) ? answer.value.trim() : "";
+    }
+    function addEntry(win, kind, parentId="") {
+      const title=askName(win,kind==="client"?"Nom du client":kind==="project"?"Nom du projet":"Titre de l’événement");
+      if(title) send({type:"workspaceAdd",kind,parentId,title,start:kind==="event"?today():"",end:kind==="event"?today():""});
+    }
+    function updateEntry(id, change) { send({type:"update",id,...change}); }
+    function calendarApi() {
+      return ChromeUtils.importESModule("resource:///modules/calendar/calUtils.sys.mjs").cal;
+    }
+    function calendarList() {
+      try { return calendarApi().manager.getCalendars().filter(c=>!c.readOnly&&!c.getProperty("disabled")&&c.getProperty("capabilities.events.supported")!==false); }
+      catch(error) { console.error("Tâches & Mails : agenda",error); return []; }
+    }
+    function dateValue(cal, value, allDay, end=false) {
+      if (!/^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2})?$/.test(value)) throw new Error("Date ou heure manquante.");
+      const [date, time="00:00"]=value.split("T");
+      const [y,m,d]=date.split("-").map(Number), [h,min]=time.split(":").map(Number);
+      if (!allDay&&!value.includes("T")) throw new Error("Indiquez les heures de début et de fin.");
+      const dt=cal.createDateTime();
+      dt.resetTo(y,m-1,d,h,min,0,cal.dtz.defaultTimezone);
+      dt.isDate=allDay;
+      if(allDay&&end) dt.day+=1; // fin exclusive de VEVENT
+      return dt;
+    }
+    const calendarJobs=new Set();
+    async function publishEvent(win,t,calendarId) {
+      if(calendarJobs.has(t.id)) return;
+      calendarJobs.add(t.id);
+      try {
+        const cal=calendarApi(), calendar=calendarList().find(c=>c.id===calendarId);
+        if(!calendar) throw new Error("Aucun agenda modifiable sélectionné.");
+        if(t.eventId) throw new Error("Cet événement est déjà lié à un agenda.");
+        const start=dateValue(cal,t.start,t.allDay), end=dateValue(cal,t.end,t.allDay,true);
+        if(start.compare(end)>=0) throw new Error("La fin doit être après le début.");
+        const uid=`${t.id}@taches-mails`;
+        let saved=await calendar.getItem(uid);
+        if(!saved) {
+          const item=typeof cal.createEvent==="function" ? cal.createEvent() : new (ChromeUtils.importESModule("resource:///modules/CalEvent.sys.mjs").CalEvent)(); item.id=uid; item.calendar=calendar; item.title=t.title;
+          item.startDate=start; item.endDate=end;
+          item.setProperty("DESCRIPTION",t.desc||""); item.setProperty("LOCATION",t.location||"");
+          item.setProperty("STATUS",t.eventStatus==="option"?"TENTATIVE":"CONFIRMED");
+          saved=await calendar.addItem(item);
+        }
+        updateEntry(t.id,{calendarId:calendar.id,eventId:saved?.id||uid});
+      } catch(error) { Services.prompt.alert(win,"Agenda",String(error.message||error)); }
+      finally { calendarJobs.delete(t.id); }
+    }
+    async function readEvent(win,t,edit=false) {
+      try {
+        const cal=calendarApi(), calendar=cal.manager.getCalendarById(t.calendarId);
+        const item=await calendar?.getItem(t.eventId);
+        if(!item) throw new Error("Événement introuvable dans l’agenda. Aucun lien n’a été supprimé.");
+        if(edit) {
+          const main=Services.wm.getMostRecentWindow("mail:3pane");
+          if(typeof main?.modifyEventWithDialog!=="function") throw new Error("Éditeur indisponible : ouvrez l’événement dans l’agenda Thunderbird.");
+          main.modifyEventWithDialog(item,true); return;
+        }
+        const patch=eventSnapshot(cal,item,t);
+        if(Object.keys(patch).some(k=>patch[k]!==t[k]))updateEntry(t.id,patch);
+      } catch(error) { Services.prompt.alert(win,"Agenda",String(error.message||error)); }
+    }
+    function eventSnapshot(cal,item,t) {
+      const iso=(dt,exclusive=false)=>{
+        const d=dt.isDate?dt.clone():dt.getInTimezone(cal.dtz.defaultTimezone); if(d.isDate&&exclusive)d.day-=1;
+        const pad=n=>String(n).padStart(2,"0");
+        return `${d.year}-${pad(d.month+1)}-${pad(d.day)}${d.isDate?"":`T${pad(d.hour)}:${pad(d.minute)}`}`;
+      };
+      const status=item.getProperty("STATUS");
+      return {title:item.title,desc:item.getProperty("DESCRIPTION")||"",location:item.getProperty("LOCATION")||"",start:iso(item.startDate),end:iso(item.endDate,true),allDay:item.startDate.isDate,eventStatus:status==="CANCELLED"?"cancelled":t.eventStatus==="done"?"done":status==="TENTATIVE"?"option":"confirmed"};
+    }
+    let lastCalendarSync=0, syncingCalendars=false;
+    async function syncCalendarLinks() {
+      if(syncingCalendars||Date.now()-lastCalendarSync<60000||!records.some(t=>t.kind==="event"&&t.eventId))return;
+      syncingCalendars=true;lastCalendarSync=Date.now();
+      try {
+        const cal=calendarApi();
+        for(const t of records.filter(r=>r.kind==="event"&&r.eventId)) {
+          try {
+            const calendar=cal.manager.getCalendarById(t.calendarId);
+            const item=await calendar?.getItem(t.eventId);
+            if(!item)continue; // aucune suppression automatique, même hors ligne
+            const patch=eventSnapshot(cal,item,t);
+            if(Object.keys(patch).some(k=>patch[k]!==t[k]))updateEntry(t.id,patch);
+          } catch(error) { console.warn("Tâches & Mails : actualisation agenda",error); }
+        }
+      } catch(error) { console.warn("Tâches & Mails : agenda indisponible",error); }
+      finally { syncingCalendars=false; }
+    }
+    async function linkExistingEvent(win,t,calendarId) {
+      try {
+        const cal=calendarApi(),calendar=calendarList().find(c=>c.id===calendarId);
+        if(!calendar)throw new Error("Choisissez un agenda.");
+        const date=t.start?.slice(0,10)||today();
+        const from=dateValue(cal,date,true),to=from.clone(); to.day+=31;
+        const items=(await calendar.getItemsAsArray(Ci.calICalendar.ITEM_FILTER_TYPE_EVENT,100,from,to))
+          .filter(i=>i.startDate&&i.endDate&&!i.recurrenceInfo&&!records.some(r=>r.eventId===i.id&&r.calendarId===calendarId));
+        if(!items.length)throw new Error("Aucun événement non lié sur les 31 jours à partir de la date de début.");
+        const chosen={value:0};
+        const labels=items.map(i=>`${i.startDate.icalString.slice(0,8)} · ${i.title}`);
+        if(Services.prompt.select(win,"Associer un événement","Événement existant",labels,chosen)) {
+          const item=items[chosen.value];
+          updateEntry(t.id,{calendarId,eventId:item.id,...eventSnapshot(cal,item,t)});
+        }
+      } catch(error) { Services.prompt.alert(win,"Agenda",String(error.message||error)); }
+    }
+    function renderWorkspace(win,list) {
+      const doc=win.document,state=panes.get(win),scroll=list.scrollTop;
+      // Pendant une saisie, ne pas détruire le formulaire à cause d'un autre événement de stockage.
+      if(doc.activeElement?.closest?.(".tm-workspace") && ["text","textarea"].includes(doc.activeElement.type)) return;
+      const el=(tag,props,...children)=>make(doc,tag,props,...children);
+      const btn=(text,action,title="",cls="")=>el("button",{className:`tm-btn ${cls}`,textContent:text,title,onclick:e=>{e.stopPropagation();action(e);}});
+      const div=(cls,...children)=>el("div",{className:cls},...children);
+      const text=(value,cls="")=>el("span",{className:cls,textContent:value});
+      const update=(t,change)=>updateEntry(t.id,change);
+      const record=id=>records.find(x=>x.id===id);
+      const children=(id,kind)=>records.filter(t=>t.parentId===id&&Store.kind(t)===kind);
+      const input=(t,key,type="text",disabled=false)=>el("input",{type,value:t[key]||"",disabled,onchange:e=>update(t,{[key]:e.target.value})});
+      const field=(label,control)=>div("tm-vfield",text(label,"tm-muted"),control);
+      const filter=t=>btn(`✉ ${tasks.find(r=>r.id===t.id)?.mails.length||0}`,()=>toggleFilter(win,t.id),"Filtrer les mails",`tm-filter${state.filter===t.id?" on":""}`);
+      const card=(t,...body)=>{const box=div("tm-work-card",...body);box.style.setProperty("--tm-task-color",Store.color(t.color));box.classList.toggle("tm-active",state.filter===t.id);dropZone(box,mails=>send({type:"link",id:t.id,mails}), t.kind==="project"?id=>{if(Store.kind(record(id)||{})==="task"&&record(id))updateEntry(id,{parentId:t.id});}:null);return box;};
+      const color=t=>{ const x=input(t,"color","color"); x.title="Couleur du bloc";return x; };
+      const mailDetails=t=>{
+        const aggregate=tasks.find(r=>r.id===t.id)||t;
+        const options=mailOptions(win,aggregate);syncOptions(options,aggregate,state);
+        if(t.kind!=="event") options.append(el("label",{className:"tm-check"},el("input",{type:"checkbox",checked:t.includeChildren!==false,onchange:e=>update(t,{includeChildren:e.target.checked})}),"Inclure les mails des éléments enfants"));
+        const mails=div("tm-work-mails",options);
+        for(const m of t.mails) mails.append(div("tm-mail",btn(m.subject,()=>send({type:"open",mid:m.mid}),m.author,"tm-title"),btn("✕",()=>send({type:"unlink",id:t.id,mid:m.mid}),"Délier ce mail")));
+        mails.append(btn("+ Associer la sélection",()=>{const hdrs=win.gDBView?.getSelectedMsgHdrs?.()||[];if(hdrs.length)send({type:"link",id:t.id,mails:Array.from(hdrs,h=>({mid:h.messageId,subject:h.mime2DecodedSubject||h.subject||"(sans objet)",author:h.mime2DecodedAuthor||h.author}))});},"Associer les mails sélectionnés sans les déplacer"));
+        return mails;
+      };
+      const notes=t=>el("textarea",{value:t.desc||"",rows:2,placeholder:"Dernières informations / notes de suivi",onchange:e=>update(t,{desc:e.target.value})});
+      const rowTask=t=>{
+        const closed=Store.isClosed(t,settings), closedState=settings.states.find(x=>x.closed)?.id;
+        const row=div("tm-task-row",btn(closed?"✓":"○",()=>update(t,{state:closed?settings.defaultState:closedState||t.state}),closed?"Rouvrir":"Terminer"),btn(t.title,()=>{state.tab="tasks";setPref("view","all");setPref("state","all");search=t.title;doc.querySelector("#tm-panel .tm-search").value=search;update(t,{open:true});render(win);},"Ouvrir la tâche","tm-title"),filter(t));
+        row.classList.toggle("done",closed);row.draggable=true;row.addEventListener("dragstart",e=>{e.dataTransfer.setData(TASK_TYPE,t.id);e.dataTransfer.effectAllowed="move";});
+        dropZone(row,mails=>send({type:"link",id:t.id,mails}));return row;
+      };
+      const eventCard=t=>{
+        const project=record(t.parentId), icon=text(eventIcons[t.eventType]||"◷","tm-event-icon");icon.style.color=eventColors[t.eventType]||"#64748b";
+        const day=t.start?.slice(0,10), date=day?day.slice(8,10)+"/"+day.slice(5,7):"–";
+        const status={option:"Option",confirmed:"Confirmé",done:"Réalisé",cancelled:"Annulé"}[t.eventStatus]||"Option";
+        const summary=div("tm-event-line",text(date,"tm-event-date"),icon,div("tm-event-main",btn(t.title,()=>update(t,{open:!t.open}),"Ouvrir l’événement","tm-title"),text(`${eventTypes.find(x=>x[0]===t.eventType)?.[1]||"Événement"} · ${status}${state.tab==="planning"&&project?" · "+project.title:""}`,"tm-muted"),text(t.allDay?(t.end&&t.end!==t.start?`Jusqu’au ${t.end.slice(0,10)}`:"Journée entière"):`${t.start?.slice(11)||"?"} – ${t.end?.slice(11)||"?"}`,"tm-muted")),filter(t));
+        const box=card(t,summary);if(!t.open)return box;
+        const linked=!!t.eventId;
+        const dateInput=key=>el("input",{type:t.allDay?"date":"datetime-local",value:t[key]||"",disabled:linked,onchange:e=>update(t,{[key]:e.target.value})});
+        box.append(field("Type",menu(doc,eventTypes,t.eventType,v=>update(t,{eventType:v}))),field("État",menu(doc,linked?[["option","Option"],["confirmed","Confirmé"],["done","Réalisé"]]:[["option","Option"],["confirmed","Confirmé"],["done","Réalisé"]],t.eventStatus,v=>update(t,{eventStatus:v}))),
+          field("Titre",input(t,"title","text",linked)),field("Lieu",input(t,"location","text",linked)),
+          el("label",{className:"tm-check"},el("input",{type:"checkbox",checked:t.allDay,disabled:linked,onchange:e=>{const allDay=e.target.checked;update(t,{allDay,start:allDay?t.start.slice(0,10):t.start.slice(0,10)+"T09:00",end:allDay?t.end.slice(0,10):t.end.slice(0,10)+"T10:00"});}}),"Journée entière"),
+          field("Début",dateInput("start")),field("Fin",dateInput("end")),el("textarea",{rows:2,value:t.desc||"",disabled:linked,placeholder:"Notes",onchange:e=>update(t,{desc:e.target.value})}),mailDetails(t));
+        if(linked) box.append(div("tm-row",btn("Ouvrir dans l’agenda",()=>readEvent(win,t,true)),btn("↻ Actualiser",()=>readEvent(win,t))));
+        else {const cals=calendarList();const selected=cals.find(c=>c.id===t.calendarId)?.id||cals[0]?.id||"";
+          if(cals.length) box.append(field("Agenda",menu(doc,cals.map(c=>[c.id,c.name]),selected,v=>update(t,{calendarId:v}))),btn("Ajouter à l’agenda",()=>publishEvent(win,records.find(r=>r.id===t.id)||t,selected),"Créer un événement dans l’agenda choisi","tm-primary"),btn("Associer un événement existant",()=>linkExistingEvent(win,t,selected),"Chercher les événements du mois à partir de la date de début"));
+          else box.append(text("Aucun agenda modifiable. Configurez un agenda dans Thunderbird, puis revenez ici.","tm-muted"));}
+        return box;
+      };
+      const projectCard=t=>{
+        const tt=children(t.id,"task"),ee=children(t.id,"event");
+        const head=div("tm-row",btn(t.open?"▾":"▸",()=>update(t,{open:!t.open})),btn(t.title,()=>update(t,{open:!t.open}),"Déplier le projet","tm-title"),text(t.archived?"Archivé":"En cours","tm-status"),filter(t));
+        const box=card(t,head,div("tm-counts",text(`${tt.filter(x=>Store.isClosed(x,settings)).length}/${tt.length} tâches`),text(`${ee.length} événements`)));
+        if(!t.open)return box;
+        box.append(div("tm-row",text(projectLabel(t).split(" · ")[0],"tm-muted tm-title"),btn("⚙",()=>{state.editId=state.editId===t.id?"":t.id;render(win);},"Modifier le projet")),...(state.editId===t.id?[field("Titre",input(t,"title")),field("Couleur",color(t)),notes(t)]:t.desc?[text(t.desc,"tm-muted")]:[]),mailDetails(t),div("tm-section",text("Tâches"),btn("+ Tâche",()=>{const title=askName(win,"Titre de la tâche");if(title)send({type:"add",title,parentId:t.id,folder:currentFolder(win)?.URI||""});})),...tt.map(rowTask),div("tm-section",text("Planning du projet"),btn("+ Événement",()=>addEntry(win,"event",t.id))),...ee.sort((a,b)=>a.start.localeCompare(b.start)).map(eventCard),btn("Filtrer les mails du projet",()=>toggleFilter(win,t.id),"","tm-primary"),btn(t.archived?"Réactiver le projet":"Archiver le projet",()=>update(t,{archived:!t.archived})));
+        return box;
+      };
+      const q=search.trim().toLowerCase();const matches=t=>!q||`${t.title} ${t.desc} ${t.mails.map(m=>m.subject).join(" ")}`.toLowerCase().includes(q);
+      const body=div("tm-workspace");list.replaceChildren(body);
+      if(state.tab==="planning") {
+        const events=records.filter(t=>t.kind==="event"&&matches(t)).sort((a,b)=>a.start.localeCompare(b.start));
+        body.append(div("tm-section",text("Planning des projets"),btn("+ Événement",()=>{const projects=records.filter(r=>r.kind==="project"&&!r.archived);if(!projects.length){Services.prompt.alert(win,"Tâches & Mails","Créez d’abord un projet.");return;}const selected={value:0};if(Services.prompt.select(win,"Nouvel événement","Projet",projects.map(projectLabel),selected))addEntry(win,"event",projects[selected.value].id);})));
+        if(!events.length)body.append(text("Aucun événement. Ajoutez-en depuis un projet.","tm-empty"));else body.append(...events.map(eventCard));
+      } else {
+        body.append(div("tm-section",text("Clients et projets"),btn("+ Client",()=>addEntry(win,"client")),btn(state.archived?"Actifs":"Archives",()=>{state.archived=!state.archived;render(win);})));
+        const clients=records.filter(t=>t.kind==="client");
+        if(!clients.length)body.append(text("Créez un client pour organiser vos projets et leurs mails.","tm-empty"));
+        for(const c of clients){const all=children(c.id,"project"),pp=all.filter(p=>!!p.archived===!!state.archived&&(matches(c)||matches(p)||records.some(t=>t.parentId===p.id&&matches(t))));if(q&&!matches(c)&&!pp.length)continue;
+          const client=card(c,div("tm-row",btn(c.open?"▾":"▸",()=>update(c,{open:!c.open})),btn(c.title,()=>update(c,{open:!c.open}),"Déplier le client","tm-title"),filter(c),btn("+ Projet",()=>addEntry(win,"project",c.id))));
+          if(c.open||q){client.append(div("tm-row",btn("⚙ Client",()=>{state.editId=state.editId===c.id?"":c.id;render(win);}),btn("Mails et filtres",()=>{state.mailId=state.mailId===c.id?"":c.id;render(win);})),...(state.editId===c.id?[field("Client",input(c,"title")),field("Couleur",color(c)),notes(c)]:[]),...(state.mailId===c.id?[mailDetails(c)]:[]),...pp.map(projectCard));}
+          body.append(client);
+        }
+      }
+      list.scrollTop=scroll;
     }
 
     function render(win) {
@@ -1035,7 +1296,7 @@ return Store;
       const filtered = tasks.find(t => t.id === state.filter);
       banner.hidden = !filtered;
       banner.textContent = filtered
-        ? `${state.conversation?.mode === "person" ? "Correspondants" : state.conversation ? "Conversations" : "Mails"} de « ${filtered.title} » — tout afficher ✕` : "";
+        ? `${state.conversation ? "Correspondants" : "Mails"} de « ${filtered.title} » — tout afficher ✕` : "";
       const wide = doc.querySelector("#tm-panel .tm-wide");
       wide.hidden = !filtered?.mails.length && !state.conversation;
       syncOptions(wide, filtered, state);
@@ -1044,8 +1305,18 @@ return Store;
       error.hidden = !state.error;
       if (filtered) wide.style.setProperty("--tm-task-color", Store.color(filtered.color));
 
+      const warning = doc.querySelector("#tm-panel .tm-warning");
+      warning.hidden = !settings.backupError;
+      warning.title = settings.backupError || "";
+
+      const tab = state.tab || "tasks";
+      doc.querySelectorAll("#tm-panel .tm-tab").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.tab === tab)));
+      doc.querySelector("#tm-panel .tm-head").hidden = tab !== "tasks";
+      doc.querySelector("#tm-panel .tm-views").hidden = tab !== "tasks";
+      doc.querySelector("#tm-panel .tm-search").placeholder = tab === "tasks" ? "Filtrer les tâches…" : "Rechercher un client, un projet…";
+      if (tab !== "tasks") { renderWorkspace(win, list); return; }
       const visible = Store.sort(
-        Store.filter(tasks, settings, { view, state: stateFilter, folder, mids, text: search, today: today() }), settings);
+        Store.filter(records.filter(t => Store.kind(t) === "task"), settings, { view, state: stateFilter, folder, mids, text: search, today: today() }), settings);
       const focused = doc.activeElement;
       const focusedTask = focused?.closest?.(".tm-card-options")?.closest(".tm-task")?.dataset.taskId;
       const scroll = list.scrollTop;
@@ -1060,8 +1331,7 @@ return Store;
       for (const t of visible) {
         const update = change => send({ type: "update", id: t.id, ...change });
         const closed = Store.isClosed(t, settings);
-        const badge = make(doc, "span", { className: "tm-badge",
-          textContent: `Priorité ${t.priority}`, title: `Priorité de la tâche : ${t.priority}` });
+        const badge = make(doc, "span", { className: "tm-badge", title: "Priorité", textContent: String(t.priority) });
         const sub = view !== "all" && folder && t.folder.startsWith(`${folder}/`);
         const due = t.due && !closed ? (t.due < today() ? " late" : t.due <= soon ? " soon" : "") : "";
         const options = mailOptions(win, t);
@@ -1070,22 +1340,23 @@ return Store;
           refocus = [...options.querySelectorAll("input")].find(input => input.className === focused.className);
         }
         const row = make(doc, "div", { className: "tm-row tm-line", draggable: true,
-          title: `${t.title}\n${Store.folderName(t.folder)}`,
+          title: [t.title, `Priorité ${t.priority}`, t.due && `Échéance ${fr(t.due)}`, Store.folderName(t.folder)]
+            .filter(Boolean).join("\n"),
           onclick: () => update({ open: !t.open }) },
           make(doc, "button", { className: `tm-btn tm-filter${state.filter === t.id ? " on" : ""}`,
             textContent: t.mails.length ? `✉${t.mails.length}` : "–",
-            title: "Filtrer les mails de cette tâche",
+            title: Store.scope(t.scope) === "person"
+              ? "Afficher tous les mails des correspondants de cette tâche" : "N'afficher que les mails de cette tâche",
             onclick: e => {
               e.stopPropagation();
               toggleFilter(win, t.id);
             } }),
+          badge,
+          make(doc, "span", { className: "tm-state",
+            textContent: settings.states.find(x => x.id === t.state)?.name || "" }),
           make(doc, "span", { className: "tm-title", textContent: `${sub ? "└ " : ""}${t.title}` }),
-          make(doc, "div", { className: "tm-subline" },
-            make(doc, "div", { className: "tm-meta" }, badge,
-              make(doc, "span", { className: "tm-state",
-                textContent: settings.states.find(x => x.id === t.state)?.name || "" }),
-              ...(t.due ? [make(doc, "span", { className: `tm-date${due}`, textContent: fr(t.due) })] : [])),
-            options));
+          // Date courte pour laisser la place au titre ; l'année complète est dans l'info-bulle.
+          make(doc, "span", { className: `tm-date${due}`, textContent: t.due ? fr(t.due).slice(0, 5) : "" }));
         row.addEventListener("dragstart", e => {
           e.dataTransfer.setData(TASK_TYPE, t.id);
           e.dataTransfer.effectAllowed = "move";
@@ -1098,6 +1369,7 @@ return Store;
           const field = (label, control) =>
             make(doc, "div", { className: "tm-row tm-field" }, make(doc, "span", { textContent: label }), control);
           box.append(
+            field("Mails", options),
             field("Couleur", make(doc, "div", { className: "tm-palette" },
               ...[
                 ["#64748b", "Gris ardoise"], ["#94a3b8", "Gris clair"], ["#475569", "Gris foncé"],
@@ -1119,6 +1391,7 @@ return Store;
                 b.setAttribute("aria-pressed", String(Store.color(t.color) === color));
                 return b;
               }))),
+            field("Projet", menu(doc, [["", "Indépendante"], ...records.filter(r => r.kind === "project").map(r => [r.id, projectLabel(r)])], t.parentId || "", v => update({ parentId: v }))),
             field("Titre", make(doc, "input", { type: "text", value: t.title, className: "tm-name",
               onchange: e => e.target.value.trim() && update({ title: e.target.value.trim() }) })),
             make(doc, "textarea", { value: t.desc, rows: 3, placeholder: "Descriptif",
@@ -1227,18 +1500,26 @@ return Store;
       const wide = mailOptions(win);
       wide.hidden = true;
       wide.append(make(doc, "div", { className: "tm-scope-error", hidden: true }));
-      const title = make(doc, "div", { className: "tm-heading", textContent: "Tâches et mails" });
+      const title = make(doc, "div", { className: "tm-heading tm-row" }, make(doc,"span", {className:"tm-title",textContent:"Tâches & Mails"}),
+        make(doc,"button",{className:"tm-btn",textContent:"⚙",title:"Réglages",onclick:()=>send({type:"settings"})}));
+      const tabs = make(doc,"div",{className:"tm-tabs"});
+      for (const [tab,label] of [["tasks","Tâches"],["projects","Projets"],["planning","Planning"]]) {
+        const b=make(doc,"button",{className:"tm-tab",textContent:label,onclick:()=>{state.tab=tab; render(win);}});
+        b.dataset.tab=tab; tabs.append(b);
+      }
       const list = make(doc, "div", { className: "tm-list" });
       // Déposer dans le vide ou sur la barre du haut crée une nouvelle tâche.
       dropZone(head, mails => add({ mails }));
-      dropZone(list, mails => add({ mails }));
+      dropZone(list, mails => { if (!state.tab || state.tab === "tasks") add({ mails }); });
       const filterText = make(doc, "input", { type: "search", placeholder: "Filtrer les tâches…",
         className: "tm-search", value: search,
         oninput: e => {
           search = e.target.value;
           [...panes.keys()].forEach(render);
         } });
-      pane.append(title, head, views, filterText, banner, wide, list);
+      const warning = make(doc, "button", { className: "tm-btn tm-warning", hidden: true,
+        textContent: "⚠ Sauvegarde automatique en échec", onclick: () => send({ type: "settings" }) });
+      pane.append(title, tabs, head, warning, views, filterText, banner, wide, list);
       // Le panneau suit le dossier et la sélection ; le filtre reste actif d'un dossier à l'autre.
       win.addEventListener("folderURIChanged", () => win.setTimeout(() => {
         if (!panes.has(win)) {
@@ -1252,7 +1533,7 @@ return Store;
       // Une sélection de dossier quitte la vue élargie sans changer d'onglet.
       // Le clic sur le dossier déjà sélectionné est aussi pris en charge.
       const returnToSelected = uri => {
-        if (uri && state.conversation && !state.transitioning) leaveConversations(win, null, uri);
+        if (uri && state.conversation && !state.transitioning) { state.filter=""; leaveConversations(win, null, uri); }
       };
       win.folderTree?.addEventListener("select", () => {
         const uri = win.folderTree.selectedRow?.uri;
@@ -1307,6 +1588,7 @@ return Store;
 
     // Équipe les onglets courrier, y compris ceux ouverts plus tard.
     function scan() {
+      syncCalendarLinks();
       for (const main of Services.wm.getEnumerator("mail:3pane")) {
         for (const tab of main.gTabmail?.tabInfo || []) {
           const win = tab.mode.name === "mail3PaneTab" ? tab.chromeBrowser?.contentWindow : null;
@@ -1360,7 +1642,8 @@ return Store;
       taskPane: {
         async show(newTasks, newSettings) {
           // Copie dans ce contexte pour ne pas dépendre de celui de l'arrière-plan.
-          tasks = JSON.parse(JSON.stringify(newTasks));
+          records = JSON.parse(JSON.stringify(newTasks));
+          tasks = records;
           for (const [key, pending] of pendingOptions) {
             const task = tasks.find(t => t.id === pending.id);
             if (!task || task[pending.field] === pending.value || Date.now() > pending.until) {
@@ -1368,6 +1651,7 @@ return Store;
               pendingOptions.delete(key);
             } else task[pending.field] = pending.value;
           }
+          tasks = Store.filterRecords(records);
           for (const id of colorCache.keys()) if (!tasks.some(t => t.id === id && t.colorMails)) colorCache.delete(id);
           settings = JSON.parse(JSON.stringify(newSettings));
           if (!timer) {
@@ -1391,6 +1675,12 @@ return Store;
               leaveConversations(win);
               continue;
             }
+            if (state.conversation) {
+              const filtered = tasks.find(t => t.id === state.filter);
+              if (filtered && state.conversation.key !== scopeKey(filtered)) {
+                showConversations(win, Store.scope(filtered.scope));
+              }
+            }
             if (state.filter) {
               // Tâche supprimée : sans cela, la liste des mails resterait vide.
               if (!tasks.some(t => t.id === state.filter)) {
@@ -1401,6 +1691,42 @@ return Store;
             }
             render(win);
             refreshColors(win);
+          }
+        },
+        async chooseFolder(title) {
+          const win = Services.wm.getMostRecentWindow("mail:3pane");
+          const picker = Cc["@mozilla.org/filepicker;1"].createInstance(Ci.nsIFilePicker);
+          picker.init(win.browsingContext, title, Ci.nsIFilePicker.modeGetFolder);
+          const result = await new Promise(resolve => picker.open(resolve));
+          return result === Ci.nsIFilePicker.returnOK ? picker.file.path : null;
+        },
+        async writeBackup(folder, file, text, keep) {
+          const match = /^taches-mails-\d{4}-\d\d-\d\d-([a-z0-9]{4})(-avant-restauration-\d{6})?\.json$/.exec(file);
+          const { ExtensionError } = ExtensionUtils;
+          if (!match) {
+            throw new ExtensionError("Nom de sauvegarde invalide");
+          }
+          // Le dossier n'est jamais créé : un disque débranché doit se voir, pas être remplacé.
+          if (!(await IOUtils.exists(folder))) {
+            throw new ExtensionError(`Dossier introuvable : ${folder}`);
+          }
+          const path = PathUtils.join(folder, file);
+          try {
+            // Écrit à côté puis renomme : une coupure ne laisse pas de fichier à moitié écrit.
+            await IOUtils.writeUTF8(path, text, { tmpPath: `${path}.tmp`, flush: true });
+          } catch (error) {
+            console.error("Tâches et mails : sauvegarde", error);
+            throw new ExtensionError(`Écriture impossible dans ${folder}`);
+          }
+          // Ne supprime que les plus anciens fichiers de cette installation.
+          try {
+            const own = new RegExp(`^taches-mails-\\d{4}-\\d\\d-\\d\\d-${match[1]}(-avant-restauration-\\d{6})?\\.json$`);
+            const files = (await IOUtils.getChildren(folder)).filter(p => own.test(PathUtils.filename(p))).sort();
+            for (const old of files.slice(0, Math.max(0, files.length - Math.max(3, keep)))) {
+              await IOUtils.remove(old);
+            }
+          } catch (error) {
+            console.error("Tâches et mails : anciennes sauvegardes", error);
           }
         },
         onAction: new ExtensionCommon.EventManager({

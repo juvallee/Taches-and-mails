@@ -1,42 +1,22 @@
-# Tâches et mails
+# Tâches & Mails — 2.0.0 (version de test)
 
-Module Thunderbird (140 et plus) : une liste de tâches priorisées sous la liste des dossiers, sur lesquelles on glisse des mails.
-
-> Version locale 1.5.7, issue de la V1.4.2 du [projet commun](https://github.com/ahachechsaintnazaire-afk/Taches-and-mails). Le dépôt original n'est pas modifié. Les tests Node et DOM simulés sont automatisés ; les nouvelles fonctionnalités restent à valider dans Thunderbird réel.
+Fork personnel de [Tâches et mails](https://github.com/ahachechsaintnazaire-afk/Taches-and-mails), basé sur le XPI 1.7.0 fourni par Julien. Le projet original et la branche `main` ne sont pas modifiés.
 
 ## Installation
 
-1. Télécharger `taches-mails-<version>.xpi`.
-2. Thunderbird : *Modules complémentaires*, roue dentée, *Installer un module depuis un fichier*.
-
-Le module demande un accès complet : il utilise une API « Experiment » pour ajouter le panneau.
+Exportez vos données depuis les réglages de la 1.7.0, puis installez `taches-mails-2.0.0.xpi` **par-dessus** la version précédente, sans désinstaller celle-ci. Le même identifiant d'extension permet de conserver le stockage. Cette version est non signée et destinée à des essais ; utilisez le mode de chargement accepté par votre Thunderbird.
 
 ## Utilisation
 
-- Créer une tâche : saisir un titre puis Entrée, ou glisser un mail dans une zone vide.
-- Lier des mails : les glisser sur une tâche. Un clic ouvre le mail.
-- Chaque tâche, même repliée, affiche « Conversations », « Correspondants » et « Colorer ». Le choix est mémorisé par tâche. Les deux premières cases sont exclusives. Décochez-les pour ne voir que les mails liés.
-- Le bouton ✉ applique le choix de la tâche dans le même onglet. Les cases du filtre actif et celles de sa fiche sont synchronisées. Régler une autre tâche ne change pas la liste de mails en cours.
-- Case « Élargir aux conversations » : affiche dans la page courante tous les mails des mêmes conversations, réponses envoyées et autres dossiers compris (sauf corbeille, indésirables et brouillons), sans les lier à la tâche. Les dossiers et les tâches restent à gauche. Décocher la case, ou choisir un dossier, rétablit la vue native dans la même page, sans créer d'onglet.
-- Case « Tous les mails des correspondants » : retrouve les échanges reçus et envoyés avec les expéditeurs ou destinataires directs externes des mails liés, même si les objets diffèrent. Les identités propres sont exclues. Les deux modes élargis sont exclusifs et le choix est mémorisé par tâche.
-- Dans le détail de chaque tâche, choisir parmi 24 couleurs puis cocher « Colorer » sur la fiche. La couleur s'applique aux mails du mode choisi, sans ajout de tag ni modification des messages. Un mail lié directement est prioritaire sur une correspondance élargie ; entre tâches du même type, la priorité habituelle départage. L'index de couleurs élargies est actualisé périodiquement (environ deux minutes).
-- La V1.5 conserve le même identifiant de module pour retrouver les données existantes. Exportez-les avant mise à jour ; ne désinstallez pas l'ancienne version. Les deux versions ne peuvent pas cohabiter dans le même profil.
-- Colonne « Tâches » : à activer dans le sélecteur de colonnes (affichage en tableau).
-- Vues : tous les dossiers, ce dossier, sous-dossiers, mail sélectionné, urgentes.
-- États, plage de priorités et modèle de rapport se règlent avec ⚙.
-- Bouton 📄 : prépare un brouillon de rapport, sans l'envoyer.
-- « Transférer à un collègue » (détail d'une tâche) : brouillon avec un événement d'agenda (`tache.ics`), le texte et les mails liés en pièces jointes. Les pièces jointes d'origine voyagent avec les mails.
+- **Tâches** : liste historique, priorités sans couleur imposée, échéances, états configurables, glisser-déposer, rapport et transfert. Le champ Projet permet de rattacher une tâche existante sans déplacer ses mails.
+- **Projets** : créez un client, puis un ou plusieurs projets. Dépliez les fiches ; ajoutez des tâches ou des événements. Glissez des mails sur la fiche voulue ou utilisez « Associer la sélection ». Les projets archivés restent consultables via Archives.
+- **Filtres** : le bouton ✉ filtre la liste courante. Sur les clients/projets, les mails directement associés et ceux des descendants sont dédoublonnés. Désactivez « Inclure les mails des éléments enfants » pour ne garder que les liens directs. Les deux modes élargis (conversations via références des messages, correspondants externes) se combinent. Les couleurs sont locales et n'ajoutent pas de tags IMAP. Les messages restent dans leurs dossiers initiaux. Un mail associé directement à plusieurs fiches peut prendre la couleur prioritaire selon le tri des tâches.
+- **Planning** : ajoutez une réunion, un tournage, un repérage, de la postproduction ou une livraison. Indiquez début/fin, journée entière ou horaires, lieu et notes. Une option est TENTATIVE dans l'agenda ; confirmé est CONFIRMED. « Réalisé » est un état local.
+- **Agenda** : choisissez un agenda Thunderbird modifiable. « Ajouter à l'agenda » crée un événement avec identifiant stable. « Associer un événement existant » cherche les événements non récurrents sur 31 jours à partir de la date de début. Les modifications d'un événement lié se font dans l'éditeur natif (y compris les invitations et les rappels), puis sont relues via Actualiser ou lors de la vérification périodique. Aucune invitation n'est envoyée automatiquement. Aucun événement d'agenda n'est supprimé automatiquement. Configurez Google Agenda au préalable dans Thunderbird pour bénéficier de sa synchronisation.
+- **Sauvegardes** : la sauvegarde automatique 1.7.0 et l'export incluent désormais `workspace` (clients, projets, événements). Les tâches historiques restent séparées. Les liens vers l'agenda ne constituent pas une sauvegarde de l'agenda lui-même. Les exports antérieurs sans workspace ne suppriment pas les projets existants.
 
-Les données restent dans le profil Thunderbird local. Désinstaller le module les efface : pensez à exporter.
+## Validation
 
-## Wiki
-
-Le [mode d'emploi complet](wiki/README.md) explique l'installation, l'utilisation, les réglages et le stockage des données.
-
-## Développement
-
-    npm install
-    npm test
-    npm run build
+`npm install`, `npm test`, `npm run build`. Tests Node et DOM simulés : tâches historiques, transfert, couleurs, hiérarchie/filtres et agenda simulé. Filtrage même onglet également rejoué avec les fonctions de vue de Thunderbird 162. Le module n'a pas encore été exécuté dans un vrai profil Thunderbird 162 ni synchronisé avec un agenda Google réel : validation utilisateur nécessaire. Les événements récurrents et la collaboration sur les données du module ne sont pas pris en charge dans cette version.
 
 Inspiré du module « tasks and mails » de Gilles Orsini, devenu incompatible. Le code a été réécrit.

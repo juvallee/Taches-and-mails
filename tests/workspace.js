@@ -1,0 +1,13 @@
+const assert=require('node:assert/strict');const S=require('../store');const s=S.settings();
+let w=[];const add=(id,kind,parentId)=>w=S.workspaceApply(w,{type:'workspaceAdd',id,kind,parentId,title:id},s);
+add('c','client');add('p','project','c');add('p2','project','c');add('e','event','p');add('bad','event','c');assert.equal(w.length,4);
+let tasks=S.apply([],{type:'add',id:'t',parentId:'p',title:'Tournage',mails:[{mid:'a',author:'alice@x.test'},{mid:'b'}]},s);
+for (const [id,mid] of [['c','c'],['p','a'],['p2','d'],['e','e']])w=S.workspaceApply(w,{type:'link',id,mails:[{mid}]},s);
+const all=()=>S.filterRecords([...tasks,...w]);const ids=id=>all().find(t=>t.id===id).mails.map(m=>m.mid).sort();
+assert.deepEqual(ids('c'),['a','b','c','d','e']);assert.deepEqual(ids('p'),['a','b','e']);assert.deepEqual(ids('p2'),['d']);assert.deepEqual(ids('t'),['a','b']);
+w=S.workspaceApply(w,{type:'update',id:'p',includeChildren:false,scope:'both',color:'#aabbcc',colorMails:true},s);assert.deepEqual(ids('p'),['a']);assert.deepEqual(ids('c'),['a','b','c','d','e']);
+w=S.workspaceApply(w,{type:'update',id:'p',archived:true},s);assert.equal(w.find(t=>t.id==='p').archived,true);assert.equal(w.find(t=>t.id==='p').scope,'both');
+assert.equal(S.workspaceApply(w,{type:'delete',id:'p'},s).length,w.length);
+const backup=JSON.parse(S.backupText(tasks,s,w));assert.deepEqual(backup.tasks[0].mails,tasks[0].mails);assert.equal(backup.workspace.length,4);assert.equal(backup.workspace[0].open,false);
+assert.equal(S.migrate(tasks,s)[0].parentId,'p');assert.equal(S.scope('person'),'person');assert.equal(S.scope('thread'),'thread');assert.equal(S.scope('both'),'both');
+console.log('HIERARCHIE, DEDOUBLONNAGE, FILTRES, ARCHIVES, SAUVEGARDE OK');

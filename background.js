@@ -4,19 +4,101 @@ let pushQueue = Promise.resolve();
 const today = () => new Date().toLocaleDateString("sv-SE");
 
 async function load() {
-  const data = await browser.storage.local.get({ tasks: [], settings: {} });
+  const data = await browser.storage.local.get({ tasks: [], settings: {}, workspace: [] });
   const settings = Store.settings(data.settings);
-  return { settings, tasks: Store.migrate(data.tasks, settings) };
+  return { settings, tasks: Store.migrate(data.tasks, settings), workspace: Store.workspace(data.workspace, settings) };
 }
 
 function push() {
   // Les notifications de stockage ne doivent pas arriver dans le désordre.
   pushQueue = pushQueue.catch(console.error).then(async () => {
-    const { tasks, settings } = await load();
-    await browser.taskPane.show(tasks, settings);
+    const { tasks, settings, workspace } = await load();
+    const { backup } = await browser.storage.local.get({ backup: {} });
+    await browser.taskPane.show([...tasks, ...workspace], { ...settings, backupError: backup.folder ? backup.error || "" : "" });
   });
   return pushQueue;
 }
+
+// Sauvegarde automatique : un fichier par jour, réécrit après chaque modification.
+let backups = Promise.resolve();
+let backupTimer = 0;
+
+const backupConfig = async () =>
+  ({ ...Store.BACKUP, ...(await browser.storage.local.get({ backup: {} })).backup });
+
+// « before » : copie séparée, faite avant une restauration qui remplace tout.
+async function backup({ force = false, before = false } = {}) {
+  const config = await backupConfig();
+  if (!config.folder) {
+    return config;
+  }
+  const { tasks, settings, workspace } = await browser.storage.local.get({ tasks: [], settings: {}, workspace: [] });
+  // Une liste vide ne doit jamais écraser une bonne sauvegarde.
+  if (!tasks.length && !workspace.length) {
+    return config;
+  }
+  const text = Store.backupText(tasks, settings, workspace);
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  const hash = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
+  if (hash === config.hash && !config.error && !force) {
+    return config;
+  }
+  // L'heure évite qu'une seconde restauration le même jour écrase la première copie.
+  const time = new Date().toLocaleTimeString("sv-SE").replaceAll(":", "");
+  const file = `taches-mails-${today()}-${config.id}${before ? `-avant-restauration-${time}` : ""}.json`;
+  try {
+    await browser.taskPane.writeBackup(config.folder, file, text, config.keep);
+    Object.assign(config, { last: new Date().toISOString(), file, hash, error: "" });
+  } catch (error) {
+    console.error("Sauvegarde automatique", error);
+    config.error = error.message || String(error);
+  }
+  await browser.storage.local.set({ backup: config });
+  return config;
+}
+
+// Une seule opération à la fois sur la configuration et les fichiers.
+function backupTask(run) {
+  const result = backups.then(run);
+  backups = result.catch(console.error);
+  return result;
+}
+
+function scheduleBackup(delay = 30000) {
+  clearTimeout(backupTimer);
+  backupTimer = setTimeout(() => backupTask(backup), delay);
+}
+
+// Demandes de la page de réglages. Elle passe par ici : le code privilégié ne doit servir qu'un contexte.
+browser.runtime.onMessage.addListener(message => {
+  if (message?.type !== "backup") {
+    return undefined;
+  }
+  return backupTask(async () => {
+    const config = await backupConfig();
+    if (message.op === "choose") {
+      const folder = await browser.taskPane.chooseFolder("Dossier des sauvegardes de « Tâches et mails »");
+      if (!folder) {
+        return config;
+      }
+      // L'identifiant évite que deux ordinateurs écrasent leurs fichiers dans un même dossier.
+      const id = config.id || Math.random().toString(36).slice(2, 6).padEnd(4, "0");
+      await browser.storage.local.set({ backup: { ...config, id, folder, last: "", file: "", hash: "", error: "" } });
+      return backup({ force: true });
+    }
+    if (message.op === "keep") {
+      config.keep = Math.min(Math.max(Math.trunc(Number(message.keep)) || 30, 3), 365);
+      await browser.storage.local.set({ backup: config });
+      return config;
+    }
+    if (message.op === "off") {
+      const off = { ...config, folder: "", last: "", file: "", hash: "", error: "" };
+      await browser.storage.local.set({ backup: off });
+      return off;
+    }
+    return message.op === "status" ? config : backup({ force: true, before: message.op === "before" });
+  });
+});
 
 // Texte lisible d'un mail : la version texte si elle existe, sinon le HTML nettoyé.
 async function mailText(id) {
@@ -92,8 +174,15 @@ async function handle(action) {
     await browser.compose.beginNew({ to: addresses(settings.report.to), cc: addresses(settings.report.cc),
       subject, body, isPlainText: false });
   } else {
-    const { tasks, settings } = await load();
-    await browser.storage.local.set({ tasks: Store.apply(tasks, action, settings) });
+    const { tasks, settings, workspace } = await load();
+    const item = workspace.find(t => t.id === action.id);
+    if (action.type === "workspaceAdd" || item) {
+      if (action.type === "delete" && tasks.some(t => t.parentId === action.id)) return;
+      await browser.storage.local.set({ workspace: Store.workspaceApply(workspace, action, settings) });
+    } else {
+      if ("parentId" in action && action.parentId && !workspace.some(t => t.id === action.parentId && t.kind === "project")) return;
+      await browser.storage.local.set({ tasks: Store.apply(tasks, action, settings) });
+    }
   }
 }
 
@@ -109,5 +198,18 @@ browser.taskPane.onAction.addListener(action => {
   }
   queue = queue.then(() => handle(action)).catch(console.error);
 });
-browser.storage.onChanged.addListener(() => push().catch(console.error));
+browser.storage.onChanged.addListener(changes => {
+  push().catch(console.error);
+  if (changes.tasks || changes.settings || changes.workspace) {
+    scheduleBackup();
+  }
+});
 push().catch(console.error);
+// Au démarrage : rattrape une modification faite juste avant la fermeture.
+scheduleBackup(10000);
+// Après un échec (disque débranché, réseau absent), nouvel essai régulier.
+setInterval(async () => {
+  if ((await backupConfig()).error) {
+    scheduleBackup(0);
+  }
+}, 600000);
